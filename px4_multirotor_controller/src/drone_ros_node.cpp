@@ -225,8 +225,27 @@ void DroneRosNode::loadControllerConfig() {
                   : config.tracking_backend == TrackingBackend::SMC
                         ? "smc"
                         : config.tracking_backend == TrackingBackend::PVA_SMC ? "pva_smc"
-                                                                              : "px4_local";
-    // 将配置传递给控制器
+                        : config.tracking_backend == TrackingBackend::PVA_PD ? "pva_pd"
+                                                                             : "px4_local";
+    std::string control_combination;
+    nh_private_.getParam("experiment_control_combination", control_combination);
+    if (!control_combination.empty()) {
+        const auto matches_tracking = [&] {
+            if (control_combination == "step-pd" || control_combination == "lifted-pd") {
+                return config.tracking_backend == TrackingBackend::PVA_PD &&
+                       config.pd.hold_reference == (control_combination == "step-pd");
+            }
+            if (control_combination == "lifted-smc-limited" ||
+                control_combination == "lifted-smc-unlimited") {
+                return config.tracking_backend == TrackingBackend::PVA_SMC &&
+                       config.px4_local_lift == Px4LocalLiftMode::ZeroOrderHold;
+            }
+            return false;
+        };
+        if (!matches_tracking()) {
+            throw std::invalid_argument("tracking configuration differs from selected control combination");
+        }
+    }
     controller_.setConfig(config);
     sensor_data_.feedback_source = config.feedback_source;
     // Capture the original load clocks at the setConfig boundary only. The
@@ -238,6 +257,7 @@ void DroneRosNode::loadControllerConfig() {
         load_fact_.node_name = ros::this_node::getName();
         load_fact_.instance_id = boost::uuids::to_string(boost::uuids::random_generator()());
         load_fact_.tracking_backend = tracking_backend;
+        load_fact_.control_combination = control_combination;
         load_fact_.position_distance_limit_metres = config.safety.max_aligned_position_error_m;
         load_fact_pending_ = true;
     } catch (const std::exception&) {

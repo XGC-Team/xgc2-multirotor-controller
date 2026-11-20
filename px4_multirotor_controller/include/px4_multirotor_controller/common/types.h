@@ -22,7 +22,12 @@ enum class TrackingBackend {
     DFBC = 2,       // 几何 DFBC attitude-rate
     SMC = 3,  // PVA 有效时刻提升 + 滑模世界加速度，经 PositionTarget 交给 PX4
     PVA_SMC = 4,  // lifted position/velocity and feedforward plus v1 SMC acceleration
+    PVA_PD = 5,
 };
+
+inline bool usesPairedPvaTracking(TrackingBackend backend) {
+    return backend == TrackingBackend::PVA_SMC || backend == TrackingBackend::PVA_PD;
+}
 
 // Input choice is independent of the tracking strategy. Existing defaults are unchanged.
 enum class FeedbackSource { RIGID_ESTIMATE, MAVROS_LOCAL };
@@ -105,6 +110,12 @@ struct ControllerConfig {
             return boundary_layer_vec ? (*boundary_layer_vec)[axis] : boundary_layer;
         }
     } smc;
+
+    struct PdParams {
+        Eigen::Vector3d kp{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d kd{Eigen::Vector3d::Zero()};
+        bool hold_reference{false};
+    } pd;
 
     // ========== 偏航角控制开关 ==========
     bool enable_yaw_control{false};  // 是否启用偏航角控制（false=忽略偏航角）

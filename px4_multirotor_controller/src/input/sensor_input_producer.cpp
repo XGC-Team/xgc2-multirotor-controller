@@ -77,7 +77,7 @@ void SensorInputProducer::start() {
         velocityCallback(message);
         if (on_input_) on_input_();
     };
-    if (driver_ && driver_->controller().getConfig().tracking_backend == TrackingBackend::PVA_SMC) {
+    if (driver_ && usesPairedPvaTracking(driver_->controller().getConfig().tracking_backend)) {
         paired_position_ = std::make_unique<message_filters::Subscriber<geometry_msgs::PoseStamped>>(
             nh_, "mavros/local_position/pose", queue_size_);
         paired_velocity_ = std::make_unique<message_filters::Subscriber<geometry_msgs::TwistStamped>>(

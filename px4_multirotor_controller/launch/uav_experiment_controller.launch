@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<launch>
+    <arg name="ns" />
+    <arg name="config_file" />
+    <arg name="world_boundary_json" />
+    <arg name="vrpn_pose_topic" />
+    <include file="$(find px4_multirotor_controller)/launch/uav_nmpc_controller.launch" pass_all_args="true">
+        <arg name="required" value="true" />
+    </include>
+</launch>

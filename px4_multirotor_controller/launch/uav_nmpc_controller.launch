@@ -6,8 +6,9 @@
     <arg name="pose_source" default="simulation" />
     <arg name="vrpn_pose_topic" default="" />
     <arg name="localization_delay_s" default="" />
+    <arg name="required" default="false" />
     <group ns="$(arg ns)">
-        <node pkg="px4_multirotor_controller" type="px4_multirotor_controller_node" name="px4_multirotor_controller" output="screen" respawn="false" clear_params="true">
+        <node pkg="px4_multirotor_controller" type="px4_multirotor_controller_node" name="px4_multirotor_controller" output="screen" required="$(arg required)" respawn="false" clear_params="true">
             <rosparam command="load" file="$(arg config_file)" subst_value="true" />
             <param name="world_boundary_json" type="str" value="$(arg world_boundary_json)" />
             <param name="pose_source" type="str" value="$(arg pose_source)" />

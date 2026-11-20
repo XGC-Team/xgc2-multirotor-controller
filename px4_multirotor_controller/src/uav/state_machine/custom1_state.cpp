@@ -39,10 +39,10 @@ std::optional<double> Custom1State::nextWake() const {
     const bool effective_time = usesStageEffectiveTime(config.tracking_backend,
                                                        config.px4_local_lift);
     if (buffer.hasPending() && effective_time &&
-        (config.tracking_backend != TrackingBackend::PVA_SMC || pair_available)) {
+        (!usesPairedPvaTracking(config.tracking_backend) || pair_available)) {
         include(buffer.pending().planning_time.toSecAtOrAfter());
     }
-    if (sample.is_valid && effective_time && config.tracking_backend != TrackingBackend::PVA_SMC) {
+    if (sample.is_valid && effective_time && !usesPairedPvaTracking(config.tracking_backend)) {
         const auto period_ns = segmentPeriodNs(config.planning_period);
         if (period_ns >= 0) {
             const Time expires = sample.planning_time + Duration().fromNSec(period_ns + 1);
@@ -50,7 +50,7 @@ std::optional<double> Custom1State::nextWake() const {
         }
     }
 
-    if (config.tracking_backend == TrackingBackend::PVA_SMC) {
+    if (usesPairedPvaTracking(config.tracking_backend)) {
         if (sample.is_valid && pair_available) include(publish_due());
         return due;
     }
@@ -172,9 +172,9 @@ void Custom1State::onEnter() {
         smc_strategy_.configure(config);
         return;
     }
-    if (config.tracking_backend == TrackingBackend::PVA_SMC) {
+    if (usesPairedPvaTracking(config.tracking_backend)) {
         controller_.custom1PublishPeriod() = 0.01;
-        controller_.logInfo("[Custom1State] Custom1 latched (pva_smc)");
+        controller_.logInfo("[Custom1State] Custom1 latched for paired PVA tracking");
         return;
     }
 
@@ -201,27 +201,30 @@ void Custom1State::onTick() {
         handleSmcMode(current_time);
         return;
     }
-    if (backend == TrackingBackend::PVA_SMC) {
-        handlePvaSmcMode(current_time);
+    if (usesPairedPvaTracking(backend)) {
+        handlePairedPvaTracking(current_time);
         return;
     }
     handlePx4LocalPassThrough(current_time);
     return;
 }
 
-void Custom1State::handlePvaSmcMode(double current_time) {
+void Custom1State::handlePairedPvaTracking(double current_time) {
     const auto config = controller_.getConfig();
     const Time now(current_time);
     auto& buffer = controller_.mpcTrajectoryBuffer();
     const bool frame_switched = promoteTrajectorySample(
-        buffer, now, TrackingBackend::PVA_SMC, config.px4_local_lift);
+        buffer, now, config.tracking_backend, config.px4_local_lift);
     const auto& reference = buffer.active();
     const auto& paired = controller_.getSensorData().paired_local_pv;
     if (!reference.is_valid || !paired || (!frame_switched && !shouldPublish(current_time)))
         return;
-    const Setpoint lifted = liftWorldLocal(reference, now, config.local_type_mask,
+    const bool pd = config.tracking_backend == TrackingBackend::PVA_PD;
+    const Time reference_time = pd && config.pd.hold_reference ? reference.planning_time : now;
+    const Setpoint lifted = liftWorldLocal(reference, reference_time, config.local_type_mask,
                                            config.enable_yaw_control);
-    controller_.getSetpoint() = pvaSmcSetpoint(lifted, *paired, config);
+    controller_.getSetpoint() = pd ? pvaPdSetpoint(lifted, *paired, config)
+                                   : pvaSmcSetpoint(lifted, *paired, config);
     controller_.emitFlightEffect(FlightSetpoint{current_time});
     last_publish_time_ = current_time;
 }
@@ -718,8 +721,8 @@ void Custom1State::onExit() {
         controller_.logInfo("[Custom1State] Exiting UAV SMC acceleration tracking");
         smc_strategy_.exit();
         sync_strategy_entered_ = false;
-    } else if (backend == TrackingBackend::PVA_SMC) {
-        controller_.logInfo("[Custom1State] Exiting UAV PVA SMC tracking");
+    } else if (usesPairedPvaTracking(backend)) {
+        controller_.logInfo("[Custom1State] Exiting paired PVA tracking");
     } else {
         controller_.logInfo("[Custom1State] Exiting PX4 local pass-through");
         px4_local_raw_strategy_.exit();

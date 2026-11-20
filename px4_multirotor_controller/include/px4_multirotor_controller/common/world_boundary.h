@@ -52,6 +52,7 @@ struct ControllerLoadFact {
     std::string local_pose_topic;
     std::string world_pose_topic;
     std::string tracking_backend;
+    std::string control_combination;
     double position_distance_limit_metres;
     std::uint64_t ros_time_ns;
     std::uint64_t unix_time_ns;

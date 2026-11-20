@@ -36,4 +36,21 @@ inline Setpoint pvaSmcSetpoint(const Setpoint& reference, const SensorData::Loca
     return output;
 }
 
+// Keep the same PVA interface to the inner loop as the sliding-mode controller.
+inline Setpoint pvaPdSetpoint(const Setpoint& reference, const SensorData::LocalPv& measured,
+                              const ControllerConfig& config) {
+    const Eigen::Vector3d ep = Eigen::Vector3d(reference.x, reference.y, reference.z) - measured.position;
+    const Eigen::Vector3d ev = Eigen::Vector3d(reference.vx, reference.vy, reference.vz) - measured.velocity;
+    const Eigen::Vector3d feedback = config.pd.kp.cwiseProduct(ep) + config.pd.kd.cwiseProduct(ev);
+    Setpoint output = reference;
+    output.ax += feedback.x();
+    output.ay += feedback.y();
+    output.az += feedback.z();
+    output.coordinate_frame = 1;
+    output.type_mask = kDefaultPvaLocalTypeMask;
+    if (config.enable_yaw_control)
+        output.type_mask &= static_cast<uint16_t>(~kIgnoreYawBit);
+    return output;
+}
+
 }  // namespace px4_multirotor_controller

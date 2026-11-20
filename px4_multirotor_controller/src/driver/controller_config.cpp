@@ -199,6 +199,16 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
         config.tracking_backend = TrackingBackend::SMC;
     } else if (tracking_backend == "pva_smc") {
         config.tracking_backend = TrackingBackend::PVA_SMC;
+    } else if (tracking_backend == "pva_pd") {
+        config.tracking_backend = TrackingBackend::PVA_PD;
+        const auto kp = getOptionalPositiveVector3Param(parameters, "pd/kp");
+        const auto kd = getOptionalPositiveVector3Param(parameters, "pd/kd");
+        if (!kp || !kd) {
+            throw std::invalid_argument("pva_pd requires positive pd/kp and pd/kd vectors");
+        }
+        config.pd.kp = *kp;
+        config.pd.kd = *kd;
+        parameters.param("pd/hold_reference", config.pd.hold_reference, config.pd.hold_reference);
     } else {
         parameters.logf(true, "[DroneRosNode] Unknown tracking_backend=%s, using px4_local",
                         tracking_backend.c_str());
@@ -218,6 +228,10 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
                         px4_local_lift.c_str());
         config.px4_local_lift = Px4LocalLiftMode::Legacy;
         px4_local_lift = "legacy";
+    }
+    if (config.tracking_backend == TrackingBackend::PVA_PD &&
+        config.px4_local_lift != Px4LocalLiftMode::ZeroOrderHold) {
+        throw std::invalid_argument("pva_pd requires effective-time planner samples (zero_order_hold)");
     }
     parameters.param("smc/k1", config.smc.k1, config.smc.k1);
     parameters.param("smc/k2", config.smc.k2, config.smc.k2);

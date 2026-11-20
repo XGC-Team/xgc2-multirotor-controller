@@ -61,7 +61,7 @@ class Custom1State {
     void handleNmpcEventMode(double current_time);
     void handleSynchronousAttitudeRateMode(double current_time);
     void handleSmcMode(double current_time);
-    void handlePvaSmcMode(double current_time);
+    void handlePairedPvaTracking(double current_time);
     void handlePx4LocalPassThrough(double current_time);
     void consumeNmpcResult(double current_time);
     void dispatchNmpcRequest(double current_time);

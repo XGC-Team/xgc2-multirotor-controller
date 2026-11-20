@@ -94,7 +94,8 @@ class SmcCustom1RuntimeTest : public ::testing::Test {
         sensor_.uav_state_estimate_stats.is_new = true;
     }
 
-    void start(TrackingBackend backend, Px4LocalLiftMode lift = Px4LocalLiftMode::Legacy) {
+    void start(TrackingBackend backend, Px4LocalLiftMode lift = Px4LocalLiftMode::Legacy,
+               bool hold_pd_reference = false) {
         controller_ = std::make_unique<DroneController>(sensor_);
         ControllerConfig config;
         config.tracking_backend = backend;
@@ -102,6 +103,9 @@ class SmcCustom1RuntimeTest : public ::testing::Test {
         config.px4_local_lift = lift;
         config.nmpc.hover_thrust_enabled = true;
         config.planning_period = 0.1;
+        config.pd.hold_reference = hold_pd_reference;
+        config.pd.kp = Eigen::Vector3d::Constant(4.0);
+        config.pd.kd = Eigen::Vector3d::Constant(3.6);
         controller_->setConfig(config);
         config_ = controller_->getConfig();
         tick();
@@ -314,6 +318,38 @@ TEST_F(SmcCustom1RuntimeTest, FuturePvaFrameWakesAndPublishesAtItsEffectiveTime)
     ASSERT_TRUE(publishedCommand(*controller_).position);
     ASSERT_TRUE(controller_->nextWake());
     EXPECT_NEAR(*controller_->nextWake() - *due, 0.01, 1e-8);
+}
+
+TEST_F(SmcCustom1RuntimeTest, SteppedPdHoldsThePlannerSample) {
+    start(TrackingBackend::PVA_PD, Px4LocalLiftMode::ZeroOrderHold, true);
+    enterCustom1();
+    const double t0 = controller_->getCurrentTime();
+    sensor_.paired_local_pv = SensorData::LocalPv{Eigen::Vector3d(0.0, 0.0, 1.0),
+                                                 Eigen::Vector3d::Zero()};
+    cache(Time(t0), Time(t0), Eigen::Vector3d(0.0, 0.0, 1.0),
+          Eigen::Vector3d(0.4, 0.0, 0.0), Eigen::Vector3d(0.2, 0.0, 0.0));
+    at(t0 + 0.05);
+    const auto command = publishedCommand(*controller_);
+    ASSERT_TRUE(command.position);
+    EXPECT_NEAR(command.position_cmd.x, 0.0, 1e-9);
+    EXPECT_NEAR(command.position_cmd.vx, 0.4, 1e-9);
+    EXPECT_NEAR(command.position_cmd.ax, 0.2 + 3.6 * 0.4, 1e-9);
+}
+
+TEST_F(SmcCustom1RuntimeTest, LiftedPdIntegratesTheSamePlannerSample) {
+    start(TrackingBackend::PVA_PD, Px4LocalLiftMode::ZeroOrderHold);
+    enterCustom1();
+    const double t0 = controller_->getCurrentTime();
+    sensor_.paired_local_pv = SensorData::LocalPv{Eigen::Vector3d(0.0, 0.0, 1.0),
+                                                 Eigen::Vector3d::Zero()};
+    cache(Time(t0), Time(t0), Eigen::Vector3d(0.0, 0.0, 1.0),
+          Eigen::Vector3d(0.4, 0.0, 0.0), Eigen::Vector3d(0.2, 0.0, 0.0));
+    at(t0 + 0.05);
+    const auto command = publishedCommand(*controller_);
+    ASSERT_TRUE(command.position);
+    EXPECT_NEAR(command.position_cmd.x, 0.02025, 1e-9);
+    EXPECT_NEAR(command.position_cmd.vx, 0.41, 1e-9);
+    EXPECT_NEAR(command.position_cmd.ax, 0.2 + 4.0 * 0.02025 + 3.6 * 0.41, 1e-9);
 }
 
 TEST_F(SmcCustom1RuntimeTest, BoundaryArrivalPreservesTheNowEffectivePendingSegment) {

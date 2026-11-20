@@ -194,6 +194,9 @@ std::string controllerLoadFactJSON(const std::optional<WorldBoundary>& boundary,
     values["localPoseTopic"] = fact.local_pose_topic;
     values["worldPoseTopic"] = fact.world_pose_topic;
     values["trackingBackend"] = fact.tracking_backend;
+    if (!fact.control_combination.empty()) {
+        values["controlCombination"] = fact.control_combination;
+    }
     auto& provenance = output["provenance"];
     provenance["boundary"] = "controller-setConfig-returned";
     provenance["topics"] = "sensor-input-producer-set-args";
