@@ -176,6 +176,7 @@ TEST(ControllerTransports, EachDeliveredImuIsConsumedOnceEvenInOneCallbackBatch)
     ControllerConfig config;
     config.tracking_backend = TrackingBackend::PX4_LOCAL;
     config.safety.acc_saturation_xy = 1.0;
+    config.safety.emergency_acc_xy = 1.0;
     driver.controller().setConfig(config);
     ros1_utils::PositionQualityStats quality;
     SensorInputProducer producer(nh, data, quality, driver.statistics(), 20, [] {}, &driver);
@@ -521,8 +522,9 @@ TEST(ControllerTransports, RosLocalPvUsesActualExactTimePairs) {
     EXPECT_NEAR(data.local_pos_stats.frequency_hz, 25.0, 1e-6);
     EXPECT_NEAR(data.local_velocity_stats.frequency_hz, 50.0, 1e-6);
 
-    // Stalled velocity completion cannot grant a fresh lifetime to an expired pose.
-    ros::Time::setNow(ros::Time(201.21));
+    // Stalled velocity completion cannot grant a fresh lifetime to an expired pose
+    // (exceeding paired_local_pv_timeout_s = 0.50 s from pose at 201.04).
+    ros::Time::setNow(ros::Time(201.55));
     speed.header.stamp = position.header.stamp;
     velocity.publish(speed);
     ASSERT_EQ(callbacksForOneMessage(), 1U);
@@ -538,7 +540,7 @@ TEST(ControllerTransports, RosLocalPvUsesActualExactTimePairs) {
     fcu.publish(heartbeat);
     ASSERT_EQ(callbacksForOneMessage(), 1U);
     EXPECT_TRUE(data.state_stats.is_active);
-    EXPECT_DOUBLE_EQ(data.state_stats.last_message_time.toSec(), 201.21);
+    EXPECT_DOUBLE_EQ(data.state_stats.last_message_time.toSec(), 201.55);
     ASSERT_TRUE(data.last_fcu_connected_rx_monotonic_s);
     EXPECT_DOUBLE_EQ(*data.last_fcu_connected_rx_monotonic_s, 201.0);
     EXPECT_FALSE(data.paired_local_pv);
@@ -1155,6 +1157,95 @@ TEST(ControllerTransports, RegB_HighRateHealthySensorTrafficNeverDropsQueuedArm)
     service_spinner.stop();
     EXPECT_EQ(armed_calls.load(), kDispatchCount);
     driver.stop();
+}
+
+TEST(RosInputTransport, ShippedProfileOpticalSpikeRejectedAndPoseSourcePolicyUnified) {
+    // (A1-2) Explicit pose_source=simulation + vision_pose topic keeps requires_calibrated_imu=false
+    // and localization_delay_s=0.0 (zero split policy between controller_config and SensorInputProducer).
+    {
+        ros::CallbackQueue queue;
+        ros::NodeHandle nh("pose_source_explicit_sim");
+        nh.setCallbackQueue(&queue);
+        auto getter = [](const std::string& key, ControllerParameterValue& value) {
+            if (key == "world_boundary_json") { value = std::string("null"); return true; }
+            if (key == "pose_source") { value = std::string("simulation"); return true; }
+            if (key == "vrpn_pose_topic") { value = std::string("mavros/vision_pose/pose"); return true; }
+            return false;
+        };
+        const ControllerConfig cfg = readControllerConfig(
+            ControllerParameters(getter), "",
+            [&](const std::string& topic) { return nh.resolveName(topic); });
+        EXPECT_EQ(cfg.pose_source, "simulation");
+        EXPECT_DOUBLE_EQ(cfg.safety.localization_delay_s, 0.0);
+        EXPECT_DOUBLE_EQ(cfg.safety.position_jump_threshold, 1.5);
+
+        SensorData data;
+        ControllerDriver driver(data);
+        driver.controller().setConfig(cfg);
+        ros1_utils::PositionQualityStats quality;
+        SensorInputProducer producer(nh, data, quality, driver.statistics(), 20, [] {}, &driver);
+        producer.setVrpnPoseTopic(cfg.vrpn_pose_topic);
+        producer.start();
+        EXPECT_FALSE(data.requires_calibrated_imu);
+    }
+
+    // (A1-1 + A1-2) Omitted pose_source + vision_pose topic infers physical + 0.050s + calibrated IMU;
+    // shipped position_jump_threshold=1.5 m rejects an isolated 3.0 m ROS optical spike while
+    // accepting 2-frame post-occlusion recovery!
+    {
+        ros::CallbackQueue queue;
+        ros::NodeHandle nh("pose_source_inferred_phys");
+        nh.setCallbackQueue(&queue);
+        auto getter = [](const std::string& key, ControllerParameterValue& value) {
+            if (key == "world_boundary_json") { value = std::string("null"); return true; }
+            if (key == "vrpn_pose_topic") { value = std::string("mavros/vision_pose/pose"); return true; }
+            return false;
+        };
+        const ControllerConfig cfg = readControllerConfig(
+            ControllerParameters(getter), "",
+            [&](const std::string& topic) { return nh.resolveName(topic); });
+        EXPECT_EQ(cfg.pose_source, "physical");
+        EXPECT_DOUBLE_EQ(cfg.safety.localization_delay_s, 0.050);
+        EXPECT_DOUBLE_EQ(cfg.safety.position_jump_threshold, 1.5);
+
+        SensorData data;
+        ControllerDriver driver(data);
+        driver.controller().setConfig(cfg);
+        ros1_utils::PositionQualityStats quality;
+        SensorInputProducer producer(nh, data, quality, driver.statistics(), 20, [] {}, &driver);
+        producer.setVrpnPoseTopic(cfg.vrpn_pose_topic);
+        producer.start();
+        EXPECT_TRUE(data.requires_calibrated_imu);
+
+        auto pose_pub = nh.advertise<geometry_msgs::PoseStamped>(cfg.vrpn_pose_topic, 20);
+        const auto connect_deadline = ros::WallTime::now() + ros::WallDuration(3.0);
+        while (!pose_pub.getNumSubscribers() && ros::WallTime::now() < connect_deadline)
+            queue.callAvailable(ros::WallDuration(0.01));
+        ASSERT_EQ(pose_pub.getNumSubscribers(), 1U);
+
+        auto send_pose = [&](double stamp_s, double x) {
+            ros::Time::setNow(ros::Time(stamp_s));
+            geometry_msgs::PoseStamped msg;
+            msg.header.stamp = ros::Time(stamp_s);
+            msg.pose.position.x = x;
+            msg.pose.position.z = 1.0;
+            msg.pose.orientation.w = 1.0;
+            pose_pub.publish(msg);
+            ASSERT_EQ(queue.callOne(ros::WallDuration(2.0)), ros::CallbackQueue::Called);
+        };
+        send_pose(200.00, 0.0);
+        EXPECT_DOUBLE_EQ(data.vrpn_x, 0.0);
+        // Isolated 3.0 m optical spike at dt=20 ms MUST be rejected under shipped 1.5 m threshold.
+        send_pose(200.02, 3.0);
+        EXPECT_DOUBLE_EQ(data.vrpn_x, 0.0);
+        EXPECT_GT(data.mocap_rejection.count, 0U);
+        // After a > 0.40 s optical gap, 2 consistent frames at 3.00 / 3.02 m re-anchor cleanly.
+        send_pose(200.62, 3.00);
+        EXPECT_DOUBLE_EQ(data.vrpn_x, 0.0);
+        send_pose(200.64, 3.02);
+        EXPECT_DOUBLE_EQ(data.vrpn_x, 3.02);
+        EXPECT_EQ(data.mocap_rejection.count, 0U);
+    }
 }
 
 int main(int argc, char** argv) {

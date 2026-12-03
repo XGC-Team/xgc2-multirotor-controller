@@ -44,7 +44,7 @@ class TakeoffAscendingState {
 
     // 起飞判定参数
     static constexpr double ALTITUDE_THRESHOLD = 0.1;         // 高度到达阈值（米）
-    static constexpr double VELOCITY_THRESHOLD = 0.05;        // 速度稳定阈值（米/秒）
+    static constexpr double VELOCITY_THRESHOLD = 0.10;        // 速度稳定阈值（米/秒）
     static constexpr double ASCENDING_TIMEOUT = 30.0;         // 上升超时时间（秒）
     static constexpr double SETPOINT_PUBLISH_INTERVAL = kLocalSetpointPublishInterval;
     static constexpr int CONSECUTIVE_SETTLED_FRAMES = 5;      // 连续满足条件的帧数阈值

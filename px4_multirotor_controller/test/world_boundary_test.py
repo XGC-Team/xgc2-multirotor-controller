@@ -80,6 +80,7 @@ struct SensorData {
     struct PoseSample {
         uint64_t seq{0}, stamp_ns{0};
         double stamp_s{0}, rx_s{0}, monotonic_rx_s{0};
+        bool received_monotonic{false};
         bool has_header_stamp{false};
         bool clock_reset{false};
         double x{0}, y{0}, z{0}, qx{0}, qy{0}, qz{0}, qw{1};
@@ -95,19 +96,22 @@ struct SensorData {
 struct ControllerConfig {
     std::string pose_source{"simulation"};
     TrackingBackend tracking_backend{TrackingBackend::PX4_LOCAL};
+    bool enable_yaw_control{false};
     struct Safety {
         std::optional<WorldBoundary> world_boundary;
         bool require_control_velocity_bounds{false};
-        double pose_stale_timeout_s{2.0}, timeout_imu{0.5}, max_dt_imu{0.1};
+        double pose_stale_timeout_s{2.0}, timeout_imu{1.5}, max_dt_imu{0.1};
         WorldControlBounds mocap_gross_bounds{-100.0, 100.0, -50.0, 50.0, -5.0, 10.0};
         double localization_delay_s{0.0};
         double max_aligned_position_error_m{0.70};
-        double max_aligned_yaw_error_rad{20.0 * 3.14159265358979323846 / 180.0};
+        double max_aligned_yaw_error_rad{45.0 * 3.14159265358979323846 / 180.0};
         int aligned_pose_error_persist_count{2};
         double max_pairing_gap_s{0.100}, max_dt_local_pos{0.2};
-        double paired_local_pv_timeout_s{0.15};
+        double paired_local_pv_timeout_s{0.50};
         double max_velocity_xy{5}, max_velocity_z{2};
-        double acc_saturation_xy{3}, acc_saturation_z{3}, state_estimate_unusable_trip_delay{.15};
+        double acc_saturation_xy{6}, acc_saturation_z{4.5}, emergency_acc_xy{10}, emergency_acc_z{8}, state_estimate_unusable_trip_delay{.15};
+        double emergencyAccXy() const { return std::max(emergency_acc_xy, acc_saturation_xy); }
+        double emergencyAccZ() const { return std::max(emergency_acc_z, acc_saturation_z); }
     } safety;
 };
 constexpr uint16_t kIgnoreAfxBit{64}, kIgnoreAfyBit{128}, kIgnoreAfzBit{256}, kForceBit{512};
@@ -124,6 +128,7 @@ struct DroneController {
     const ControllerConfig& getConfig() const { return config; }
     const Setpoint& getSetpoint() const { return setpoint; }
     double getCurrentTime() const { return 100; }
+    template<class... Args> void logWarn(const char*, Args...) const {}
     template<class... Args> void logError(const char*, Args...) const {}
 };
 namespace event_type {

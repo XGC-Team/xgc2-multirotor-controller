@@ -32,5 +32,16 @@ private:
  bool read(const std::string&, ControllerParameterValue&) const;
  Getter override_, profile_; Logger logger_;
 };
-ControllerConfig readControllerConfig(const ControllerParameters&, const std::string& uav_name = {});
+inline bool isVisionPoseTopic(const std::string& topic) {
+    constexpr const char kSuffix[] = "mavros/vision_pose/pose";
+    constexpr size_t kSuffixLen = sizeof(kSuffix) - 1;
+    if (topic == kSuffix) return true;
+    return topic.size() > kSuffixLen &&
+           topic[topic.size() - kSuffixLen - 1] == '/' &&
+           topic.compare(topic.size() - kSuffixLen, kSuffixLen, kSuffix) == 0;
+}
+using TopicResolver = std::function<std::string(const std::string&)>;
+ControllerConfig readControllerConfig(const ControllerParameters&,
+                                      const std::string& uav_name = {},
+                                      TopicResolver resolve_topic = {});
 }

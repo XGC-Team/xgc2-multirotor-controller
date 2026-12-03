@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "px4_multirotor_controller/common/state_estimate_status.h"
+#include "px4_multirotor_controller/driver/controller_config.h"
 #include "px4_multirotor_controller/driver/controller_driver.h"
 #include "px4_multirotor_controller/driver/pose_ingress.h"
 #include "px4_multirotor_controller/ros_time_conversion.h"
@@ -71,7 +72,8 @@ void SensorInputProducer::start() {
         return;
     }
 
-    sensor_data_.requires_calibrated_imu = driver_ && driver_->controller().getConfig().pose_source == "physical";
+    sensor_data_.requires_calibrated_imu =
+        driver_ && driver_->controller().getConfig().pose_source == "physical";
     if (sensor_data_.feedback_source == FeedbackSource::RIGID_ESTIMATE) {
         using Estimate = rigid_state_estimator_msgs::RigidStateEstimate;
         subscribers_.push_back(nh_.subscribe<Estimate>(state_estimate_topic_, queue_size_,
@@ -360,10 +362,13 @@ void SensorInputProducer::vrpnPoseCallback(const geometry_msgs::PoseStamped::Con
     if (!msg) return;
     const auto& [receipt, liveness] = times;
     const double rx_s = receipt.toSec();
+    const double position_jump_threshold =
+        driver_ ? driver_->controller().getConfig().safety.position_jump_threshold : 1.0;
     const auto ingress = ingestVrpnPoseSample(
         sensor_data_, msg->header.stamp.sec, msg->header.stamp.nsec, rx_s,
         msg->pose.position.x, msg->pose.position.y, msg->pose.position.z, msg->pose.orientation.x,
-        msg->pose.orientation.y, msg->pose.orientation.z, msg->pose.orientation.w, liveness.toSec());
+        msg->pose.orientation.y, msg->pose.orientation.z, msg->pose.orientation.w, liveness.toSec(),
+        position_jump_threshold);
     if (ingress == PoseIngressResult::RejectedInvalid) {
         ROS_WARN_THROTTLE(
             1.0, "[SensorInputProducer] Rejected invalid vrpn_pose SE(3) pose (count=%llu)",

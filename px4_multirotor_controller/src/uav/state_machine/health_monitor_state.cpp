@@ -202,7 +202,8 @@ bool HealthMonitorState::isAlignedPoseConsistentAndFresh() const {
                          cfg.localization_delay_s > 0.0;
     if (stamped) {
         if (!position_distance_.available || !position_distance_.headings_observable ||
-            position_distance_.exceeded || position_distance_.yaw_exceeded ||
+            position_distance_.exceeded ||
+            (config.enable_yaw_control && position_distance_.yaw_exceeded) ||
             !sd.last_valid_local_stamp_ns || !sd.last_valid_vrpn_stamp_ns ||
             *sd.last_valid_local_stamp_ns < position_distance_.local_target_ns ||
             *sd.last_valid_vrpn_stamp_ns < position_distance_.local_target_ns) return false;
@@ -224,8 +225,10 @@ bool HealthMonitorState::isAlignedPoseConsistentAndFresh() const {
     }
     const double pos_err =
         std::hypot(sd.vrpn_x - sd.local_x, sd.vrpn_y - sd.local_y, sd.vrpn_z - sd.local_z);
-    return std::isfinite(pos_err) && pos_err <= cfg.max_aligned_position_error_m &&
-           shortestAngularDistanceRad(optical_yaw, local_yaw) <= cfg.max_aligned_yaw_error_rad;
+    const bool yaw_ok = !config.enable_yaw_control ||
+                        shortestAngularDistanceRad(optical_yaw, local_yaw) <=
+                            cfg.max_aligned_yaw_error_rad;
+    return std::isfinite(pos_err) && pos_err <= cfg.max_aligned_position_error_m && yaw_ok;
 }
 
 std::optional<double> HealthMonitorState::groundAdmissionRemaining() const {
@@ -253,7 +256,7 @@ std::optional<double> HealthMonitorState::groundAdmissionRemaining() const {
     // Activity is recomputed at 1 Hz. A lease ends at the actual expiry
     // of the oldest required observation even between activity updates.
     const auto restrict_topic = [&](const SensorData::TopicStats& stats, double window) {
-        if (config.pose_source == "physical" && steady && stats.last_liveness_time.isZero()) {
+        if (steady && stats.last_liveness_time.isZero()) {
             remaining = -1.0;
             return;
         }
@@ -328,6 +331,7 @@ void HealthMonitorState::resetSafetyLatches() {
     aligned_error_last_s_ = -1.0;
     last_error_event_id_ = 0;
     last_error_log_s_ = -1.0e9;
+    last_yaw_warn_s_ = -1.0e9;
     last_safety_trigger_ = SafetyTriggerEvidence{};
 }
 
@@ -458,7 +462,8 @@ bool HealthMonitorState::evaluatePoseSampleSafety(
 
     const auto elapsed_rx_s = [](const SensorData::PoseSample& cur,
                                  const SensorData::PoseSample& prev) {
-        if (cur.monotonic_rx_s > 0.0 && prev.monotonic_rx_s > 0.0) {
+        if (cur.received_monotonic && prev.received_monotonic &&
+            cur.monotonic_rx_s > 0.0 && prev.monotonic_rx_s > 0.0) {
             return cur.monotonic_rx_s - prev.monotonic_rx_s;
         }
         return cur.rx_s - prev.rx_s;
@@ -571,6 +576,15 @@ void HealthMonitorState::onTick() {
     double aligned_pos_measured = 0.0;
     double aligned_yaw_measured = 0.0;
 
+    const auto pending_vrpn_expired = [&](const PendingVrpnSample& item) {
+        if (item.sample.received_monotonic &&
+            std::isfinite(sd.current_monotonic_s) && sd.current_monotonic_s > 0.0 &&
+            std::isfinite(item.sample.monotonic_rx_s) && item.sample.monotonic_rx_s > 0.0) {
+            return (sd.current_monotonic_s - item.sample.monotonic_rx_s) > cfg.pose_stale_timeout_s;
+        }
+        return (now - item.sample.rx_s) > cfg.pose_stale_timeout_s;
+    };
+
     while (!pending_vrpn_.empty()) {
         const auto& item = pending_vrpn_.front();
         if (item.t_target_ns < 0) {
@@ -579,7 +593,7 @@ void HealthMonitorState::onTick() {
             continue;
         }
         if (local_history_.empty()) {
-            if ((now - item.sample.rx_s) > cfg.pose_stale_timeout_s || pending_vrpn_.size() > 32) {
+            if (pending_vrpn_expired(item) || pending_vrpn_.size() > 32) {
                 position_distance_ = PositionDistance{};
                 pending_vrpn_.pop_front();
                 continue;
@@ -594,7 +608,7 @@ void HealthMonitorState::onTick() {
             continue;
         }
         if (item.t_target_ns > newest_ns) {
-            if ((now - item.sample.rx_s) > cfg.pose_stale_timeout_s || pending_vrpn_.size() > 32) {
+            if (pending_vrpn_expired(item) || pending_vrpn_.size() > 32) {
                 position_distance_ = PositionDistance{};
                 pending_vrpn_.pop_front();
                 continue;
@@ -659,7 +673,8 @@ void HealthMonitorState::onTick() {
             position_distance_.evaluated_at_s = now;
             position_distance_.oldest_receipt_s = std::min(left.rx_s, item.sample.rx_s);
             position_distance_.oldest_receipt_monotonic_s.reset();
-            if (sd.last_valid_local_rx_monotonic_s && sd.last_valid_vrpn_rx_monotonic_s) {
+            if (left.received_monotonic && item.sample.received_monotonic &&
+                sd.last_valid_local_rx_monotonic_s && sd.last_valid_vrpn_rx_monotonic_s) {
                 position_distance_.oldest_receipt_monotonic_s =
                     std::min(left.monotonic_rx_s, item.sample.monotonic_rx_s);
             }
@@ -669,11 +684,26 @@ void HealthMonitorState::onTick() {
             position_distance_.yaw_exceeded =
                 position_distance_.available && yaw_err > cfg.max_aligned_yaw_error_rad;
 
+            const bool yaw_enforced = controller_config.enable_yaw_control;
+            if (!yaw_enforced && position_distance_.yaw_exceeded) {
+                const double warn_now =
+                    sd.current_monotonic_s > 0.0 ? sd.current_monotonic_s : now;
+                if ((warn_now - last_yaw_warn_s_) >= kErrorLogMinIntervalS ||
+                    warn_now < last_yaw_warn_s_) {
+                    controller_.logWarn(
+                        "[HealthMonitor] aligned_yaw_error advisory (enable_yaw_control=false): "
+                        "measured=%.1f deg threshold=%.1f deg (warn-only)",
+                        yaw_err * 180.0 / kPi, cfg.max_aligned_yaw_error_rad * 180.0 / kPi);
+                    last_yaw_warn_s_ = warn_now;
+                }
+            }
+
             const bool moderate_breach =
-                position_distance_.exceeded || position_distance_.yaw_exceeded;
+                position_distance_.exceeded || (yaw_enforced && position_distance_.yaw_exceeded);
             if (moderate_breach) {
-                const double sample_rx = item.sample.monotonic_rx_s > 0.0
-                                             ? item.sample.monotonic_rx_s : item.sample.rx_s;
+                const double sample_rx =
+                    (item.sample.received_monotonic && item.sample.monotonic_rx_s > 0.0)
+                        ? item.sample.monotonic_rx_s : item.sample.rx_s;
                 if (!aligned_breach_since_s_ || sample_rx <= aligned_error_last_s_ ||
                     sample_rx - aligned_error_last_s_ > cfg.max_dt_local_pos + 1e-9) {
                     aligned_breach_since_s_ = sample_rx;
@@ -689,7 +719,7 @@ void HealthMonitorState::onTick() {
                         aligned_pos_tripped = true;
                         aligned_pos_measured = std::max(aligned_pos_measured, err);
                     }
-                    if (position_distance_.yaw_exceeded) {
+                    if (yaw_enforced && position_distance_.yaw_exceeded) {
                         aligned_yaw_measured = std::max(aligned_yaw_measured, yaw_err);
                     }
                 }
@@ -963,9 +993,9 @@ void HealthMonitorState::onFreshImu(std::vector<FlightSignal>& signals) {
     };
     check_axis(FlightSignal::SaturationXY, "xy", std::hypot(demand(setpoint.ax, kIgnoreAfxBit),
                demand(setpoint.ay, kIgnoreAfyBit)), std::hypot(sd.mavros_world_acceleration.x(),
-               sd.mavros_world_acceleration.y()), config.safety.acc_saturation_xy, acceleration_xy_since_s_);
+               sd.mavros_world_acceleration.y()), config.safety.emergencyAccXy(), acceleration_xy_since_s_);
     check_axis(FlightSignal::SaturationZ, "z", std::abs(demand(setpoint.az, kIgnoreAfzBit)),
-               std::abs(sd.mavros_world_acceleration.z()), config.safety.acc_saturation_z,
+               std::abs(sd.mavros_world_acceleration.z()), config.safety.emergencyAccZ(),
                acceleration_z_since_s_);
 }
 

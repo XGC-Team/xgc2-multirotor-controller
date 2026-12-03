@@ -536,7 +536,8 @@ class ControllerModule {
                 const auto ingress = pmc::ingestVrpnPoseSample(
                     sensor, m.stamp_sec, m.stamp_nsec, receipt_sec, m.position[0], m.position[1],
                     m.position[2], m.orientation_xyzw[0], m.orientation_xyzw[1],
-                    m.orientation_xyzw[2], m.orientation_xyzw[3], receipt_sec);
+                    m.orientation_xyzw[2], m.orientation_xyzw[3], receipt_sec,
+                    rt.driver.controller().getConfig().safety.position_jump_threshold);
                 if (ingress == pmc::PoseIngressResult::RejectedInvalid) {
                     if (((sensor.vrpn_pose_invalid_count - 1U) % 50U) == 0U) {
                         log(kLogWarn, "rejected invalid vrpn_pose SE(3) sample (count=" +

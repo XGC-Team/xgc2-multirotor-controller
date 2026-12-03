@@ -114,6 +114,7 @@ class HealthMonitorState final {
     uint64_t last_processed_vrpn_seq_{0};
     uint32_t last_error_event_id_{0};
     double last_error_log_s_{-1.0e9};
+    double last_yaw_warn_s_{-1.0e9};
     std::deque<SensorData::PoseSample> local_history_;
     std::deque<PendingVrpnSample> pending_vrpn_;
     PoseStreamTracker vrpn_tracker_;

@@ -107,5 +107,137 @@ TEST(PhysicalClockSteps, LowAltitudeDescentAndTouchdownSurviveBothWallSteps) {
         }
     }
 }
+
+TEST(PhysicalClockSteps, FlightRuntimeElapsedAndTakeoffTimeoutUseMonotonicClockAcrossWallSteps) {
+    for (const double wall_step : {-25.0, 25.0}) {
+        SCOPED_TRACE(wall_step);
+        SensorData sensor;
+        sensor.local_pos_stats.is_active = sensor.local_velocity_stats.is_active = true;
+        sensor.imu_stats.is_active = sensor.state_stats.is_active = true;
+        sensor.vrpn_pose_stats.is_active = true;
+        sensor.fcu_connected = true;
+        sensor.fcu_mode = "MANUAL";
+        sensor.local_qw = sensor.vrpn_qw = 1.0;
+        DroneController controller(sensor);
+        ControllerConfig config;
+        config.tracking_backend = TrackingBackend::PX4_LOCAL;
+        controller.setConfig(config);
+
+        const auto refresh = [&](double mono_s, double wall_s) {
+            sensor.current_monotonic_s = mono_s;
+            sensor.local_pos_stats.last_message_time = Time(wall_s);
+            sensor.local_pos_stats.last_liveness_time = Time(mono_s);
+            sensor.local_velocity_stats.last_message_time = Time(wall_s);
+            sensor.local_velocity_stats.last_liveness_time = Time(mono_s);
+            sensor.imu_stats.last_message_time = Time(wall_s);
+            sensor.imu_stats.last_liveness_time = Time(mono_s);
+            sensor.state_stats.last_message_time = Time(wall_s);
+            sensor.state_stats.last_liveness_time = Time(mono_s);
+            sensor.vrpn_pose_stats.last_message_time = Time(wall_s);
+            sensor.vrpn_pose_stats.last_liveness_time = Time(mono_s);
+            sensor.last_valid_local_rx_s = wall_s;
+            sensor.last_valid_local_rx_monotonic_s = mono_s;
+            sensor.last_valid_vrpn_rx_s = wall_s;
+            sensor.last_valid_vrpn_rx_monotonic_s = mono_s;
+            sensor.last_fcu_connected_rx_s = wall_s;
+            sensor.last_fcu_connected_rx_monotonic_s = mono_s;
+        };
+
+        refresh(50.0, 1000.0);
+        controller.update(1000.0);
+        ASSERT_EQ(controller.flightState(), FlightState::Ready);
+
+        ASSERT_TRUE(controller.postCommand(FlightCommand::Takeoff, 1000.01));
+        refresh(50.01, 1000.01);
+        controller.update(1000.01);
+        ASSERT_EQ(controller.flightState(), FlightState::TakeoffInit);
+
+        // Wall clock steps +/-25 s while monotonic time advances only 1.0 s:
+        // FlightRuntime::elapsed() MUST stay 1.0 s (NEVER false-timeout on +25 s wall jump!).
+        refresh(51.01, 1001.01 + wall_step);
+        controller.update(1001.01 + wall_step);
+        EXPECT_EQ(controller.flightState(), FlightState::TakeoffInit);
+        EXPECT_NEAR(std::chrono::duration<double>(controller.flightElapsed()).count(), 1.0, 1e-6);
+
+        // Next wake deadline must remain in domain clock (around wall + 9.0 s), never raw monotonic 60 s.
+        const auto wake = controller.nextWake();
+        ASSERT_TRUE(wake);
+        EXPECT_GT(*wake, 1001.01 + wall_step);
+        EXPECT_LE(*wake, 1001.01 + wall_step + 9.1);
+
+        // Real 10.01 s monotonic elapsed still trips the 10 s TakeoffInit timeout cleanly.
+        for (int step = 2; step <= 10; ++step) {
+            refresh(50.01 + step, 1000.01 + step + wall_step);
+            controller.update(1000.01 + step + wall_step);
+            EXPECT_EQ(controller.flightState(), FlightState::TakeoffInit);
+        }
+        refresh(60.02, 1010.02 + wall_step);
+        controller.update(1010.02 + wall_step);
+        EXPECT_EQ(controller.flightState(), FlightState::Landing);
+    }
+}
+
+TEST(FlightRuntimeClock, SteadyEntryFollowedByOmittedLivenessDoesNotCrossCompareEpochs) {
+    SensorData sensor;
+    sensor.local_pos_stats.is_active = sensor.local_velocity_stats.is_active = true;
+    sensor.imu_stats.is_active = sensor.state_stats.is_active = true;
+    sensor.vrpn_pose_stats.is_active = true;
+    sensor.local_pos_stats.is_new = sensor.vrpn_pose_stats.is_new = true;
+    sensor.fcu_connected = true;
+    sensor.fcu_mode = "MANUAL";
+    sensor.local_qw = sensor.vrpn_qw = 1.0;
+    DroneController controller(sensor);
+    ControllerConfig config;
+    config.tracking_backend = TrackingBackend::PX4_LOCAL;
+    controller.setConfig(config);
+
+    const auto refresh_steady = [&](double mono_s, double wall_s) {
+        sensor.current_monotonic_s = mono_s;
+        sensor.local_pos_stats.last_message_time = Time(wall_s);
+        sensor.local_pos_stats.last_liveness_time = Time(mono_s);
+        sensor.local_velocity_stats.last_message_time = Time(wall_s);
+        sensor.local_velocity_stats.last_liveness_time = Time(mono_s);
+        sensor.imu_stats.last_message_time = Time(wall_s);
+        sensor.imu_stats.last_liveness_time = Time(mono_s);
+        sensor.state_stats.last_message_time = Time(wall_s);
+        sensor.state_stats.last_liveness_time = Time(mono_s);
+        sensor.vrpn_pose_stats.last_message_time = Time(wall_s);
+        sensor.vrpn_pose_stats.last_liveness_time = Time(mono_s);
+        sensor.last_valid_local_rx_s = wall_s;
+        sensor.last_valid_local_rx_monotonic_s = mono_s;
+        sensor.last_valid_vrpn_rx_s = wall_s;
+        sensor.last_valid_vrpn_rx_monotonic_s = mono_s;
+        sensor.last_fcu_connected_rx_s = wall_s;
+        sensor.last_fcu_connected_rx_monotonic_s = mono_s;
+    };
+
+    refresh_steady(50.0, 1000.0);
+    controller.update(1000.0);
+    ASSERT_EQ(controller.flightState(), FlightState::Ready);
+
+    ASSERT_TRUE(controller.postCommand(FlightCommand::Takeoff, 1000.01));
+    refresh_steady(50.01, 1000.01);
+    controller.update(1000.01);
+    ASSERT_EQ(controller.flightState(), FlightState::TakeoffInit);
+
+    // Subsequent update omits liveness (current_monotonic_s = 0.0):
+    // MUST compare domain-to-domain (~1.0 s), NEVER domain (1001.01) minus monotonic (50.01) = 951 s!
+    sensor.current_monotonic_s = 0.0;
+    sensor.local_pos_stats.last_message_time = Time(1001.01);
+    sensor.local_velocity_stats.last_message_time = Time(1001.01);
+    sensor.imu_stats.last_message_time = Time(1001.01);
+    sensor.state_stats.last_message_time = Time(1001.01);
+    sensor.vrpn_pose_stats.last_message_time = Time(1001.01);
+    sensor.last_valid_local_rx_s = 1001.01;
+    sensor.last_valid_vrpn_rx_s = 1001.01;
+    sensor.last_fcu_connected_rx_s = 1001.01;
+    controller.update(1001.01);
+    EXPECT_EQ(controller.flightState(), FlightState::TakeoffInit);
+    EXPECT_NEAR(std::chrono::duration<double>(controller.flightElapsed()).count(), 1.0, 1e-6);
+    const auto wake = controller.nextWake();
+    ASSERT_TRUE(wake);
+    EXPECT_GT(*wake, 1001.01);
+    EXPECT_LE(*wake, 1010.1);
+}
 }  // namespace
 }  // namespace px4_multirotor_controller

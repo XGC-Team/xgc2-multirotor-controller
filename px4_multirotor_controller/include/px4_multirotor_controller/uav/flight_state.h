@@ -105,6 +105,8 @@ class FlightRuntime {
     std::optional<size_t> selected_signal_;
     bool selected_command_{false};
     bool safety_preempted_{false};
+    bool entered_with_monotonic_clock_{false};
+    double entered_domain_s_{0.0};
     std::vector<uint32_t> diagnostic_events_;
 };
 

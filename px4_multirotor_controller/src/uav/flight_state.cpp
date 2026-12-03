@@ -43,7 +43,9 @@ FlightSpec::Time FlightRuntime::asClock(double seconds) {
 
 FlightRuntime::FlightRuntime(DroneController& controller)
     : controller_(controller), health_(controller), debug_(controller),
-      state_(SelfCheckState(controller), asClock(controller.getCurrentTime())) {
+      state_(SelfCheckState(controller), asClock(controller.intervalTime())),
+      entered_with_monotonic_clock_(controller.getSensorData().current_monotonic_s > 0.0),
+      entered_domain_s_(controller.getCurrentTime()) {
     state_.dispatch(FlightEnter{});
 }
 
@@ -210,7 +212,9 @@ bool FlightRuntime::update() {
             more_commands = !pending_commands_.empty();
         }
         state_.dispatch(FlightExit{});
-        state_.apply(std::move(choice), asClock(controller_.getCurrentTime()));
+        entered_with_monotonic_clock_ = controller_.getSensorData().current_monotonic_s > 0.0;
+        entered_domain_s_ = controller_.getCurrentTime();
+        state_.apply(std::move(choice), asClock(controller_.intervalTime()));
         state_.dispatch(FlightEnter{});
     } else {
         const bool hover_override = hasCommand(FlightCommand::Hover);
@@ -242,6 +246,21 @@ double FlightRuntime::entryDeadline(double seconds, bool strict) const {
     if (represented < seconds || (strict && represented == seconds))
         delta += Duration{1};
     const auto target = state_.entered_at() + delta;
+    if (entered_with_monotonic_clock_) {
+        if (controller_.getSensorData().current_monotonic_s > 0.0) {
+            const auto mono_now = asClock(controller_.getSensorData().current_monotonic_s);
+            const double remaining =
+                target > mono_now ? std::chrono::duration<double>(target - mono_now).count() : 0.0;
+            return remaining > 0.0 ? controllerDueAt(controller_.getCurrentTime(), remaining)
+                                   : controller_.getCurrentTime();
+        }
+        const auto domain_target = asClock(entered_domain_s_) + delta;
+        double due = std::chrono::duration<double>(domain_target.time_since_epoch()).count();
+        if (asClock(due) < domain_target)
+            due = std::nextafter(due + std::chrono::duration<double>(Duration{1}).count(),
+                                 std::numeric_limits<double>::infinity());
+        return due;
+    }
     double due = std::chrono::duration<double>(target.time_since_epoch()).count();
     if (asClock(due) < target)
         due = std::nextafter(due + std::chrono::duration<double>(Duration{1}).count(),
@@ -268,6 +287,12 @@ std::optional<double> FlightRuntime::nextWake() const {
 }
 
 std::chrono::steady_clock::duration FlightRuntime::elapsed() const {
+    if (entered_with_monotonic_clock_) {
+        if (controller_.getSensorData().current_monotonic_s > 0.0) {
+            return asClock(controller_.getSensorData().current_monotonic_s) - state_.entered_at();
+        }
+        return asClock(controller_.getCurrentTime()) - asClock(entered_domain_s_);
+    }
     return asClock(controller_.getCurrentTime()) - state_.entered_at();
 }
 

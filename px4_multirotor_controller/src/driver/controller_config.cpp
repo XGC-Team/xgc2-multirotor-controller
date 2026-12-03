@@ -102,7 +102,8 @@ std::optional<Eigen::Vector3d> getOptionalPositiveVector3Param(const ControllerP
 }
 
 ControllerConfig readControllerConfig(const ControllerParameters& parameters,
-                                      const std::string& uav_name) {
+                                      const std::string& uav_name,
+                                      TopicResolver resolve_topic) {
     // 读取私有参数（使用私有命名空间句柄）
     ControllerConfig config;
     std::string feedback_source = "rigid_estimate";
@@ -160,6 +161,14 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
     config.safety.world_boundary = parseWorldBoundary(boundary_json);
     readParamWithLog(parameters, "takeoff_altitude", config.takeoff_altitude,
                      "Takeoff altitude (m)");
+    readParamWithLog(parameters, "ground_altitude_m", config.ground_altitude_m,
+                     "Ground altitude threshold (m)");
+    parameters.param("safety/ground_altitude_m", config.ground_altitude_m,
+                     config.ground_altitude_m);
+    if (!std::isfinite(config.ground_altitude_m) || config.ground_altitude_m <= 0.0 ||
+        config.ground_altitude_m > 0.40) {
+        throw std::invalid_argument("ground_altitude_m must be finite and in (0, 0.40]");
+    }
 
     double per_uav_takeoff_altitude = config.takeoff_altitude;
     if (!uav_name.empty() &&
@@ -624,22 +633,35 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
             "controlVelocityBounds");
     }
 
-    std::string pose_source = "simulation";
-    parameters.param("pose_source", pose_source, pose_source);
-    if (pose_source == "physical") {
+    std::string pose_source;
+    const bool has_pose_source =
+        parameters.getParam("pose_source", pose_source) && !pose_source.empty();
+    std::string vrpn_pose_topic;
+    const bool has_vrpn_pose_topic =
+        parameters.getParam("vrpn_pose_topic", vrpn_pose_topic) && !vrpn_pose_topic.empty();
+    if (!has_pose_source) {
+        const std::string raw_topic = has_vrpn_pose_topic ? vrpn_pose_topic : "pose";
+        const std::string resolved_topic = resolve_topic ? resolve_topic(raw_topic) : raw_topic;
+        if (isVisionPoseTopic(resolved_topic)) {
+            config.pose_source = "physical";
+            config.vrpn_pose_topic = raw_topic;
+            config.safety.localization_delay_s = 0.050;
+        } else {
+            config.pose_source = "simulation";
+            config.vrpn_pose_topic = raw_topic;
+            config.safety.localization_delay_s = 0.0;
+        }
+    } else if (pose_source == "physical") {
         config.pose_source = "physical";
-        config.vrpn_pose_topic = "mavros/vision_pose/pose";
+        config.vrpn_pose_topic =
+            has_vrpn_pose_topic ? vrpn_pose_topic : "mavros/vision_pose/pose";
         config.safety.localization_delay_s = 0.050;
     } else if (pose_source == "simulation") {
         config.pose_source = "simulation";
-        config.vrpn_pose_topic = "pose";
+        config.vrpn_pose_topic = has_vrpn_pose_topic ? vrpn_pose_topic : "pose";
         config.safety.localization_delay_s = 0.0;
     } else {
         throw std::invalid_argument("pose_source must be simulation or physical");
-    }
-    std::string vrpn_pose_topic;
-    if (parameters.getParam("vrpn_pose_topic", vrpn_pose_topic) && !vrpn_pose_topic.empty()) {
-        config.vrpn_pose_topic = vrpn_pose_topic;
     }
 
     parameters.param("safety/pose_stale_timeout_s", config.safety.pose_stale_timeout_s,
@@ -766,6 +788,11 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
     // 位置跳变检测
     readParamWithLog(parameters, "position_jump_threshold", config.safety.position_jump_threshold,
                      "Position jump threshold (m)");
+    if (!std::isfinite(config.safety.position_jump_threshold) ||
+        config.safety.position_jump_threshold <= 0.0 ||
+        config.safety.position_jump_threshold > 5.0) {
+        throw std::invalid_argument("position_jump_threshold must be finite and in (0, 5.0]");
+    }
 
     // 速度限制
     readParamWithLog(parameters, "max_velocity_xy", config.safety.max_velocity_xy,
@@ -773,7 +800,7 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
     readParamWithLog(parameters, "max_velocity_z", config.safety.max_velocity_z,
                      "Max velocity Z (m/s)");
 
-    // 加速度饱和检测
+    // 加速度饱和限幅（Custom1 指令限幅）与独立紧急保护阈值（HealthMonitor）
     readParamWithLog(parameters, "acc_saturation_xy", config.safety.acc_saturation_xy,
                      "Acc saturation XY (m/s²)");
     readParamWithLog(parameters, "acc_saturation_z", config.safety.acc_saturation_z,
@@ -782,6 +809,19 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
         !std::isfinite(config.safety.acc_saturation_z) || config.safety.acc_saturation_z <= 0.0) {
         throw std::invalid_argument("acc_saturation_xy and acc_saturation_z must be finite and positive");
     }
+    parameters.param("safety/emergency_acc_xy", config.safety.emergency_acc_xy,
+                     config.safety.emergency_acc_xy);
+    parameters.param("safety/emergency_acc_z", config.safety.emergency_acc_z,
+                     config.safety.emergency_acc_z);
+    if (!std::isfinite(config.safety.emergency_acc_xy) || config.safety.emergency_acc_xy <= 0.0 ||
+        !std::isfinite(config.safety.emergency_acc_z) || config.safety.emergency_acc_z <= 0.0) {
+        throw std::invalid_argument(
+            "safety/emergency_acc_xy and safety/emergency_acc_z must be finite and positive");
+    }
+    config.safety.emergency_acc_xy =
+        std::max(config.safety.emergency_acc_xy, config.safety.acc_saturation_xy);
+    config.safety.emergency_acc_z =
+        std::max(config.safety.emergency_acc_z, config.safety.acc_saturation_z);
     readParamWithLog(parameters, "state_estimate_unusable_trip_delay",
                      config.safety.state_estimate_unusable_trip_delay,
                      "State estimate unusable trip delay (s)");

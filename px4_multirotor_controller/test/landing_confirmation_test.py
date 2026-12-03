@@ -40,6 +40,7 @@ struct SensorData {
 };
 struct Config {
     TrackingBackend tracking_backend{TrackingBackend::PX4_LOCAL};
+    double ground_altitude_m{0.18};
     struct Safety { double pose_stale_timeout_s{2.0}; } safety;
 };
 struct Setpoint {
@@ -245,12 +246,38 @@ void testFaultedLocalPositionFreezesDescentAndBlocksDisarm() {
     assert(controller.setpoint.vz == -0.2);
     assert(count(controller.signals, event_type::TOUCHDOWN) == 0);
 }
+void testParameterizedGroundAltitudeForRestingMarkerHeight() {
+    DroneController controller;
+    TestLanding landing(controller);
+    landing.onEnter();
+    // FS-150 resting marker height at 0.16 m settles under default ground_altitude_m = 0.18 m.
+    controller.sensor.local_z = controller.sensor.z = 0.16;
+    controller.sensor.local_vz = controller.sensor.vz = 0.0;
+    for (int i = 0; i < 5; ++i) tick(landing, controller);
+    assert(count(controller.outputs, output_event_type::REQUEST_ARMING) == 1);
+
+    // Above configured ground_altitude_m (0.20 m > 0.18 m) does NOT settle.
+    DroneController high_ctrl;
+    TestLanding high_landing(high_ctrl);
+    high_landing.onEnter();
+    high_ctrl.sensor.local_z = high_ctrl.sensor.z = 0.20;
+    high_ctrl.sensor.local_vz = high_ctrl.sensor.vz = 0.0;
+    for (int i = 0; i < 10; ++i) tick(high_landing, high_ctrl);
+    assert(count(high_ctrl.outputs, output_event_type::REQUEST_ARMING) == 0);
+
+    // Raising ground_altitude_m to 0.24 m confirms touchdown at 0.22 m.
+    high_ctrl.config.ground_altitude_m = 0.24;
+    high_ctrl.sensor.local_z = high_ctrl.sensor.z = 0.22;
+    for (int i = 0; i < 5; ++i) tick(high_landing, high_ctrl);
+    assert(count(high_ctrl.outputs, output_event_type::REQUEST_ARMING) == 1);
+}
 int main() {
     testTimeoutAndLateDisarmConfirmation();
     testNoCompletionFromInvalidFeedback();
     testFusedFeedbackAndReentry();
     testFaultedLocalPositionFreezesDescentAndBlocksDisarm();
-    std::cout << "Landing timeout, normal-disarm confirmation, faulted local freeze, and reentry passed\n";
+    testParameterizedGroundAltitudeForRestingMarkerHeight();
+    std::cout << "Landing timeout, normal-disarm confirmation, faulted local freeze, parameterized ground_altitude_m, and reentry passed\n";
 }
 '''
 

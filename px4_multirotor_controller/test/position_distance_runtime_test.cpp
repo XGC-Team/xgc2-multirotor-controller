@@ -424,27 +424,36 @@ TEST_F(PositionDistanceRuntimeTest, IsolatedReflectionAfterHalfSecondCannotRefre
 
 TEST_F(PositionDistanceRuntimeTest, ExactEightHzAlignmentsAccumulateOnlyContinuousDivergence) {
     start();
+    auto cfg = controller_->getConfig();
+    cfg.enable_yaw_control = true;
+    controller_->setConfig(cfg);
     enterFlightState(state_type::Hover);
-    const double half_yaw = 30 * M_PI / 360.0;
+    // 50 deg > 45 deg default when enable_yaw_control=true.
+    // 0.125 s step permits 10 + 300*0.125 = 47.5 deg/frame, so ramp 25 deg then 50 deg.
+    const double half_yaw25 = 25 * M_PI / 360.0;
+    const double half_yaw50 = 50 * M_PI / 360.0;
     const auto observe = [&](double dt, double half_angle) {
         now_ += dt;
         pushLocal(sensor_, now_, 0, 0, 1);
         pushVrpn(sensor_, now_, 0, 0, 1, 0, 0, std::sin(half_angle), std::cos(half_angle));
         controller_->update(now_);
     };
-    observe(0.125, half_yaw);
+    observe(0.125, half_yaw25);
+    observe(0.125, half_yaw50);
+    observe(0.125, half_yaw25);
     observe(0.125, 0);
+    observe(0.125, half_yaw25);
     auto continue_breach = [&] {
         for (unsigned i = 0; i < 15; ++i) {
-            observe(i % 2 ? 0.120 : 0.130, half_yaw);
+            observe(i % 2 ? 0.120 : 0.130, half_yaw50);
             EXPECT_EQ(state(), state_type::Hover);
         }
     };
     continue_breach();
     // A real interruption prevents two separate breaches from summing to 2 s.
-    observe(0.5, half_yaw);
+    observe(0.5, half_yaw50);
     continue_breach();
-    observe(0.14, half_yaw);
+    observe(0.14, half_yaw50);
     ASSERT_EQ(state(), state_type::Landing);
     EXPECT_EQ(controller_->getLastSafetyTrigger().reason, "aligned_yaw_error");
 }
@@ -466,19 +475,27 @@ TEST_F(PositionDistanceRuntimeTest, ReadyRejectsMisalignedGroundPoseAndGroundFau
     tick();
     ASSERT_EQ(state(), state_type::Ready);
 
-    // Ground Ready also drops back to SelfCheck on aligned yaw mismatch (> 20 deg).
-    const double yaw25 = 25.0 * M_PI / 180.0;
-    now_ += 0.06;  // Slow enough to measure alignment independently of jump rejection.
-    sensor_.vrpn_qz = std::sin(yaw25 * 0.5);
-    sensor_.vrpn_qw = std::cos(yaw25 * 0.5);
-    tick();
+    // When enable_yaw_control=true, ground Ready drops back to SelfCheck on aligned yaw > 45 deg.
+    auto cfg = controller_->getConfig();
+    cfg.enable_yaw_control = true;
+    controller_->setConfig(cfg);
+    for (double deg : {20.0, 40.0, 50.0}) {
+        now_ += 0.08;
+        const double yaw = deg * M_PI / 180.0;
+        sensor_.vrpn_qz = std::sin(yaw * 0.5);
+        sensor_.vrpn_qw = std::cos(yaw * 0.5);
+        tick();
+    }
     EXPECT_TRUE(controller_->getPositionDistance().yaw_exceeded);
     EXPECT_EQ(state(), state_type::SelfCheck);
 
-    now_ += 0.06;
-    sensor_.vrpn_qz = 0.0;
-    sensor_.vrpn_qw = 1.0;
-    tick();
+    for (double deg : {30.0, 10.0, 0.0}) {
+        now_ += 0.08;
+        const double yaw = deg * M_PI / 180.0;
+        sensor_.vrpn_qz = std::sin(yaw * 0.5);
+        sensor_.vrpn_qw = std::cos(yaw * 0.5);
+        tick();
+    }
     ASSERT_EQ(state(), state_type::Ready);
 
     sensor_.state_stats.is_active = false;
@@ -563,12 +580,15 @@ TEST_F(PositionDistanceRuntimeTest, TransitionKeepsBothDueAndLandingSetpointsInO
 
 TEST_F(PositionDistanceRuntimeTest, PreArmRevalidatesAlignmentAndSuppressesDueArmRequest) {
     start();
+    auto cfg = controller_->getConfig();
+    cfg.enable_yaw_control = true;
+    controller_->setConfig(cfg);
     enterFlightState(state_type::TakeoffArmRequest);
-    // Leave all receipts live. Gradually introduce yaw error exactly when the
+    // Leave all receipts live. Gradually introduce yaw error (> 45 deg) exactly when the
     // three-second ARM retry becomes due, without introducing a jump.
-    for (int i = 0; i < 298; ++i) tick();
-    const double step = 11.0 * M_PI / 180.0;
-    for (int n = 1; n <= 2; ++n) {
+    for (int i = 0; i < 295; ++i) tick();
+    const double step = 10.0 * M_PI / 180.0;
+    for (int n = 1; n <= 5; ++n) {
         sensor_.vrpn_qz = std::sin(n * step / 2);
         sensor_.vrpn_qw = std::cos(n * step / 2);
         tick();
@@ -578,12 +598,11 @@ TEST_F(PositionDistanceRuntimeTest, PreArmRevalidatesAlignmentAndSuppressesDueAr
     for (const auto& effect : controller_->flightEffects()) {
         if (const auto* request = std::get_if<FlightArmRequest>(&effect)) EXPECT_FALSE(request->arm);
     }
-    sensor_.vrpn_qz = std::sin(step / 2);
-    sensor_.vrpn_qw = std::cos(step / 2);
-    tick();
-    sensor_.vrpn_qz = 0.0;
-    sensor_.vrpn_qw = 1.0;
-    tick();
+    for (int n = 4; n >= 0; --n) {
+        sensor_.vrpn_qz = std::sin(n * step / 2);
+        sensor_.vrpn_qw = std::cos(n * step / 2);
+        tick();
+    }
     EXPECT_EQ(state(), state_type::Ready);
 }
 
@@ -846,6 +865,8 @@ TEST_F(PositionDistanceRuntimeTest, FreshImuObservationsDoNotDependOnEmptyTurns)
     config.takeoff_altitude = 1.0;
     config.safety.acc_saturation_xy = 1.0;
     config.safety.acc_saturation_z = 1.0;
+    config.safety.emergency_acc_xy = 1.0;
+    config.safety.emergency_acc_z = 1.0;
     controller_->setConfig(config);
     controller_->getSetpoint().type_mask = kDefaultPvaLocalTypeMask;
     controller_->getSetpoint().ax = 2.0;
@@ -876,6 +897,8 @@ TEST_F(PositionDistanceRuntimeTest, DistinctImuSamplesEachProduceTheirOwnSaturat
     auto config = controller_->getConfig();
     config.safety.acc_saturation_xy = 1.0;
     config.safety.acc_saturation_z = 1.0;
+    config.safety.emergency_acc_xy = 1.0;
+    config.safety.emergency_acc_z = 1.0;
     controller_->setConfig(config);
     enterFlightState(state_type::Hover);
     controller_->onFreshImu();  // Hover zero setpoint is not saturated.
@@ -1537,38 +1560,44 @@ TEST_F(PositionDistanceRuntimeTest, F05_TransientLocalAttitudeStepAndSustainedAl
     EXPECT_EQ(state(), state_type::Hover);
     EXPECT_FALSE(controller_->isLocalPositionFaulted());
 
-    // Separate run for gradual 25-deg yaw drift (inside jump rate, > 20-deg aligned yaw limit):
-    // Moderate yaw disagreement is diagnostic during short crossings and actionable only after continuous evidence beyond 2 s.
+    // Separate run for gradual 50-deg yaw drift (inside jump rate, > 45-deg aligned yaw limit
+    // when enable_yaw_control=true): diagnostic during short crossings and actionable after > 2 s.
     sensor_ = SensorData{};
     SetUp();
     now_ = 300.0;
     pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
     pushVrpn(sensor_, now_, 0.0, 0.0, 1.0);
     start();
+    auto cfg_yaw = controller_->getConfig();
+    cfg_yaw.enable_yaw_control = true;
+    controller_->setConfig(cfg_yaw);
     enterFlightState(state_type::Hover);
-    const double yaw15 = 15.0 * M_PI / 180.0;
-    now_ += 0.05;
-    pushLocal(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, 0, 1);
-    pushVrpn(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, std::sin(yaw15 * 0.5), std::cos(yaw15 * 0.5));
-    controller_->update(now_);
-    EXPECT_EQ(state(), state_type::Hover);
+    for (double deg : {15.0, 30.0, 42.0}) {
+        now_ += 0.05;
+        const double rad = deg * M_PI / 180.0;
+        pushLocal(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, 0, 1);
+        pushVrpn(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, std::sin(rad * 0.5), std::cos(rad * 0.5));
+        controller_->update(now_);
+        EXPECT_EQ(state(), state_type::Hover);
+    }
 
-    now_ += 0.05;  // +10 deg -> 25 deg total (jump 10 deg <= 27.5 deg, aligned yaw 25 deg > 20 deg)
+    const double yaw50 = 50.0 * M_PI / 180.0;
+    now_ += 0.05;  // +8 deg -> 50 deg total (> 45 deg default limit)
     pushLocal(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, 0, 1);
-    pushVrpn(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, std::sin(yaw25 * 0.5), std::cos(yaw25 * 0.5));
+    pushVrpn(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, std::sin(yaw50 * 0.5), std::cos(yaw50 * 0.5));
     controller_->update(now_);
     EXPECT_EQ(state(), state_type::Hover);
     EXPECT_TRUE(controller_->getPositionDistance().yaw_exceeded);
 
     now_ += 0.05;  // Moderate disagreement during a crossing remains diagnostic.
     pushLocal(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, 0, 1);
-    pushVrpn(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, std::sin(yaw25 * 0.5), std::cos(yaw25 * 0.5));
+    pushVrpn(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, std::sin(yaw50 * 0.5), std::cos(yaw50 * 0.5));
     controller_->update(now_);
     EXPECT_EQ(state(), state_type::Hover);
     for (int i = 0; i < 42; ++i) {
         now_ += 0.05;
         pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
-        pushVrpn(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, std::sin(yaw25 * 0.5), std::cos(yaw25 * 0.5));
+        pushVrpn(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, std::sin(yaw50 * 0.5), std::cos(yaw50 * 0.5));
         controller_->update(now_);
     }
     EXPECT_EQ(state(), state_type::Landing);
@@ -1694,6 +1723,19 @@ TEST_F(PositionDistanceRuntimeTest, F05_PhysicalCalibratedImuStaleAndSustainedAc
     tick();
     ASSERT_EQ(state(), state_type::Ready);
     enterFlightState(state_type::Hover);
+    // Agile 5.0 m/s^2 vertical accel stays well inside the relaxed 8.0 m/s^2 default (no false Landing).
+    const double agile_start_s = now_;
+    for (int i = 1; i <= 125; ++i) {
+        now_ = agile_start_s + i * 0.02;
+        pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
+        pushVrpn(sensor_, now_, 0.0, 0.0, 1.0);
+        sensor_.calibrated_imu_rx_s = sensor_.calibrated_imu_monotonic_s = now_;
+        sensor_.mavros_world_acceleration.z() = 5.0;
+        controller_->onFreshImu();
+        controller_->update(now_);
+        EXPECT_EQ(state(), state_type::Hover);
+    }
+    // True sustained runaway (9.0 m/s^2 > 8.0 m/s^2 for > 2.0 s) still trips SaturationZ.
     const double start_s = now_;
     for (int i = 1; i <= 121; ++i) {
         const double dt = i * 0.02;
@@ -1701,7 +1743,7 @@ TEST_F(PositionDistanceRuntimeTest, F05_PhysicalCalibratedImuStaleAndSustainedAc
         pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
         pushVrpn(sensor_, now_, 0.0, 0.0, 1.0);
         sensor_.calibrated_imu_rx_s = sensor_.calibrated_imu_monotonic_s = now_;
-        sensor_.mavros_world_acceleration.z() = i <= 8 || i >= 20 ? 4.0 : 0.0;
+        sensor_.mavros_world_acceleration.z() = i <= 8 || i >= 20 ? 9.0 : 0.0;
         controller_->onFreshImu();
         controller_->update(now_);
         EXPECT_EQ(state(), i > 120 ? state_type::Landing : state_type::Hover);
@@ -1709,7 +1751,7 @@ TEST_F(PositionDistanceRuntimeTest, F05_PhysicalCalibratedImuStaleAndSustainedAc
     EXPECT_EQ(controller_->getLastSafetyTrigger().signal, FlightSignal::SaturationZ);
     EXPECT_EQ(controller_->getLastSafetyTrigger().reason, "acc_saturation_z_imu");
     EXPECT_NEAR(controller_->getLastSafetyTrigger().dt_s, 2.02, 1e-9);
-    EXPECT_DOUBLE_EQ(controller_->getLastSafetyTrigger().measured, 4.0);
+    EXPECT_DOUBLE_EQ(controller_->getLastSafetyTrigger().measured, 9.0);
 }
 
 TEST_F(PositionDistanceRuntimeTest, F05_PhysicalImuStalenessUsesReceiptClock) {
@@ -1923,6 +1965,395 @@ TEST_F(PositionDistanceRuntimeTest, W1_7_W1_8_HoverClearsLatchedTrackOverBatchAn
     ASSERT_TRUE(controller_->postCommand(FlightCommand::Track, now_));
     tick();
     EXPECT_EQ(state(), state_type::Custom1);
+}
+
+TEST_F(PositionDistanceRuntimeTest, YawDisabledLogsThrottledWarningOnlyNeverBlocksOrLands) {
+    start();
+    ASSERT_FALSE(controller_->getConfig().enable_yaw_control);
+    ASSERT_EQ(state(), state_type::Ready);
+
+    static std::atomic<int> warn_logs{0};
+    warn_logs.store(0);
+    setLogSink([](LogLevel level, const char* msg) {
+        if (level == LogLevel::kWarn && msg && std::string(msg).find("aligned_yaw_error") != std::string::npos) {
+            warn_logs.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    struct ResetSink { ~ResetSink() { setLogSink(nullptr); } } reset_sink;
+
+    // Ramp yaw mismatch to 90 deg on the ground: Ready and Takeoff MUST NOT be blocked.
+    for (double deg : {20.0, 40.0, 60.0, 80.0, 90.0}) {
+        now_ += 0.08;
+        const double yaw = deg * M_PI / 180.0;
+        sensor_.vrpn_qz = std::sin(yaw * 0.5);
+        sensor_.vrpn_qw = std::cos(yaw * 0.5);
+        tick();
+        EXPECT_EQ(state(), state_type::Ready);
+    }
+    EXPECT_TRUE(controller_->getPositionDistance().yaw_exceeded);
+    EXPECT_GE(warn_logs.load(), 1);
+
+    // Takeoff admission succeeds despite 90 deg yaw mismatch when enable_yaw_control=false.
+    enterFlightState(state_type::Hover);
+    const int warns_before_hover = warn_logs.load();
+
+    // Sustain 90 deg yaw mismatch for 4.0 s mid-air: MUST stay in Hover, zero Emergency Landing,
+    // and warnings remain throttled (~1 Hz).
+    for (int i = 0; i < 80; ++i) {
+        now_ += 0.05;
+        pushLocal(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, 0, 1);
+        pushVrpn(sensor_, now_, 0.0, 0.0, 1.0, 0, 0, std::sin(M_PI / 4.0), std::cos(M_PI / 4.0));
+        controller_->update(now_);
+        EXPECT_EQ(state(), state_type::Hover);
+    }
+    EXPECT_FALSE(controller_->getLastSafetyTrigger().triggered);
+    const int hover_warns = warn_logs.load() - warns_before_hover;
+    EXPECT_GE(hover_warns, 3);
+    EXPECT_LE(hover_warns, 6);
+}
+
+TEST_F(PositionDistanceRuntimeTest, OpticalRecoveryAcceptsTwoConsistentFramesWithoutEkfVeto) {
+    start(TrackingBackend::PVA_SMC);
+    enterFlightState(state_type::Custom1);
+
+    // Simulate a 0.60 s optical occlusion behind a pillar while PX4 EKF (local_pose) stays fresh
+    // at (0.0, 0.0, 1.0) and drifts 3.0 m away from true vehicle optical pose (3.0, 0.0, 1.0)
+    // (exceeding pos_limit = 1.0 + 6.0 * 0.25 = 2.5 m so EKF genuinely disagrees).
+    const double gap_start = now_;
+    for (int i = 1; i <= 30; ++i) {
+        now_ = gap_start + 0.02 * i;
+        pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
+        provideTrackingInput();
+        controller_->update(now_);
+    }
+    ASSERT_TRUE(sensor_.local_pos_stats.is_active);
+    ASSERT_FALSE(sensor_.local_pose_invalid);
+
+    // Frame 1 after pillar occlusion: fresh drifted EKF disagrees (> 2.5 m), frame 1 is quarantined.
+    now_ += 0.02;
+    const uint64_t ns1 = static_cast<uint64_t>(std::llround(now_ * 1e9));
+    EXPECT_EQ(ingestVrpnPoseSample(sensor_, static_cast<uint32_t>(ns1 / 1000000000ULL),
+                                   static_cast<uint32_t>(ns1 % 1000000000ULL), now_,
+                                   3.0, 0.0, 1.0, 0, 0, 0, 1, now_, 1.0),
+              PoseIngressResult::RejectedJump);
+    EXPECT_DOUBLE_EQ(sensor_.vrpn_x, 0.0);
+
+    // Frame 2 arrives 20 ms later at consistent optical pose (3.02, 0.0, 1.0):
+    // MUST be accepted immediately without EKF local-veto lock even while EKF stays fresh & drifted!
+    now_ += 0.02;
+    pushLocal(sensor_, now_, 0.0, 0.0, 1.0);  // EKF is still fresh and still drifted 3.02 m away!
+    const uint64_t ns2 = static_cast<uint64_t>(std::llround(now_ * 1e9));
+    EXPECT_EQ(ingestVrpnPoseSample(sensor_, static_cast<uint32_t>(ns2 / 1000000000ULL),
+                                   static_cast<uint32_t>(ns2 % 1000000000ULL), now_,
+                                   3.02, 0.0, 1.0, 0, 0, 0, 1, now_, 1.0),
+              PoseIngressResult::AcceptedFresh);
+    EXPECT_DOUBLE_EQ(sensor_.vrpn_x, 3.02);
+    EXPECT_FALSE(sensor_.vrpn_pose_invalid);
+    EXPECT_EQ(sensor_.mocap_rejection.count, 0U);
+
+    // (A1-1) Verify shipped profile position_jump_threshold (1.5 m, NOT legacy 100 m):
+    // an isolated 3.0 m optical spike at dt=20 ms (limit = 1.5 + 6*0.02 = 1.62 m) MUST be REJECTED!
+    now_ += 0.02;
+    const uint64_t ns3 = static_cast<uint64_t>(std::llround(now_ * 1e9));
+    EXPECT_EQ(ingestVrpnPoseSample(sensor_, static_cast<uint32_t>(ns3 / 1000000000ULL),
+                                   static_cast<uint32_t>(ns3 % 1000000000ULL), now_,
+                                   6.02, 0.0, 1.0, 0, 0, 0, 1, now_, 1.5),
+              PoseIngressResult::RejectedJump);
+    EXPECT_DOUBLE_EQ(sensor_.vrpn_x, 3.02);
+
+    // Normal in-bound motion (1.0 m <= 1.62 m) under shipped 1.5 m threshold is accepted cleanly.
+    now_ += 0.02;
+    const uint64_t ns4 = static_cast<uint64_t>(std::llround(now_ * 1e9));
+    EXPECT_EQ(ingestVrpnPoseSample(sensor_, static_cast<uint32_t>(ns4 / 1000000000ULL),
+                                   static_cast<uint32_t>(ns4 % 1000000000ULL), now_,
+                                   4.02, 0.0, 1.0, 0, 0, 0, 1, now_, 1.5),
+              PoseIngressResult::AcceptedFresh);
+    EXPECT_DOUBLE_EQ(sensor_.vrpn_x, 4.02);
+}
+
+TEST_F(PositionDistanceRuntimeTest, GroundImuTimeoutIsOnePointFiveSecondsAndLeaseExceedsOneSecond) {
+    sensor_ = SensorData{};
+    now_ = 100.0;
+    double last_mono_s = 50.0;
+    sensor_.local_pos_stats.is_active = true;
+    sensor_.local_velocity_stats.is_active = true;
+    sensor_.imu_stats.is_active = true;
+    sensor_.state_stats.is_active = true;
+    sensor_.uav_state_estimate_stats.is_active = true;
+    sensor_.vrpn_pose_stats.is_active = true;
+    sensor_.uav_state_estimator_state =
+        rigid_state_estimator_msgs::RigidStateEstimate::STATE_RUNNING;
+    sensor_.fcu_connected = true;
+    sensor_.z = 1.0;
+    sensor_.requires_calibrated_imu = true;
+    sensor_.mavros_inertial_valid = true;
+    sensor_.current_monotonic_s = last_mono_s;
+    sensor_.calibrated_imu_rx_s = now_;
+    sensor_.calibrated_imu_monotonic_s = last_mono_s;
+    test::receiveGroundBackendInputs(sensor_, now_);
+    ingestFcuConnection(sensor_, true, now_, last_mono_s);
+    {
+        const uint64_t ns = static_cast<uint64_t>(std::llround(now_ * 1e9));
+        ASSERT_EQ(ingestLocalPoseSample(sensor_, static_cast<uint32_t>(ns / 1000000000ULL),
+                                        static_cast<uint32_t>(ns % 1000000000ULL), now_,
+                                        0, 0, 1, 0, 0, 0, 1, last_mono_s),
+                  PoseIngressResult::AcceptedFresh);
+        ASSERT_EQ(ingestVrpnPoseSample(sensor_, static_cast<uint32_t>(ns / 1000000000ULL),
+                                       static_cast<uint32_t>(ns % 1000000000ULL), now_,
+                                       0, 0, 1, 0, 0, 0, 1, last_mono_s),
+                  PoseIngressResult::AcceptedFresh);
+    }
+    controller_ = std::make_unique<DroneController>(sensor_);
+    ControllerConfig cfg;
+    cfg.tracking_backend = TrackingBackend::PX4_LOCAL;
+    cfg.takeoff_altitude = 1.0;
+    cfg.pose_source = "physical";
+    controller_->setConfig(cfg);
+    ASSERT_DOUBLE_EQ(controller_->getConfig().safety.timeout_imu, 1.5);
+
+    const auto step_mono = [&](double mono_s, bool refresh_imu) {
+        const double dt = mono_s - last_mono_s;
+        last_mono_s = mono_s;
+        sensor_.current_monotonic_s = mono_s;
+        now_ += dt;
+        test::receiveGroundBackendInputs(sensor_, now_);
+        ingestFcuConnection(sensor_, true, now_, mono_s);
+        const uint64_t ns = static_cast<uint64_t>(std::llround(now_ * 1e9));
+        ASSERT_EQ(ingestLocalPoseSample(sensor_, static_cast<uint32_t>(ns / 1000000000ULL),
+                                        static_cast<uint32_t>(ns % 1000000000ULL), now_,
+                                        0, 0, 1, 0, 0, 0, 1, mono_s),
+                  PoseIngressResult::AcceptedFresh);
+        ASSERT_EQ(ingestVrpnPoseSample(sensor_, static_cast<uint32_t>(ns / 1000000000ULL),
+                                       static_cast<uint32_t>(ns % 1000000000ULL), now_,
+                                       0, 0, 1, 0, 0, 0, 1, mono_s),
+                  PoseIngressResult::AcceptedFresh);
+        if (refresh_imu) {
+            sensor_.calibrated_imu_rx_s = now_;
+            sensor_.calibrated_imu_monotonic_s = mono_s;
+        }
+        controller_->update(now_);
+    };
+
+    step_mono(50.10, true);
+    ASSERT_EQ(state(), state_type::Ready);
+
+    // 1.0 s ground IMU gap (previously failed at 0.5 s!) must stay Ready.
+    step_mono(51.10, false);
+    EXPECT_EQ(state(), state_type::Ready);
+
+    // >= 1.5 s ground IMU gap drops Ready -> SelfCheck cleanly.
+    step_mono(51.65, false);
+    EXPECT_EQ(state(), state_type::SelfCheck);
+
+    // Refreshing IMU recovers Ready, and positive ARM lease exceeds 1.0 s.
+    step_mono(51.75, true);
+    ASSERT_EQ(state(), state_type::Ready);
+    ASSERT_TRUE(controller_->postCommand(FlightCommand::Takeoff, now_));
+    step_mono(51.76, true);
+    ASSERT_EQ(state(), state_type::TakeoffInit);
+    sensor_.fcu_mode = "ALTCTL";
+    for (int i = 0; i < 2; ++i) { sensor_.state_stats.is_new = true; step_mono(51.80 + i * 0.05, true); }
+    sensor_.fcu_mode = "OFFBOARD";
+    sensor_.state_stats.is_new = true;
+    step_mono(51.90, true);
+    ASSERT_EQ(state(), state_type::TakeoffArmRequest);
+    std::optional<FlightArmRequest> arm_req;
+    for (int i = 1; i <= 40 && !arm_req; ++i) {
+        step_mono(51.90 + i * 0.10, true);
+        for (const auto& effect : controller_->flightEffects()) {
+            if (const auto* req = std::get_if<FlightArmRequest>(&effect); req && req->arm) {
+                arm_req = *req;
+            }
+        }
+    }
+    ASSERT_TRUE(arm_req && arm_req->authorization.valid());
+    const double remaining_s =
+        std::chrono::duration<double>(arm_req->authorization.expires -
+                                      GroundArmAuthorization::Clock::now())
+            .count();
+    EXPECT_GT(remaining_s, 1.0);
+}
+
+TEST_F(PositionDistanceRuntimeTest, PendingVrpnExpiryUsesMonotonicClockAcrossWallSteps) {
+    sensor_ = SensorData{};
+    now_ = 100.0;
+    double mono_s = 50.0;
+    sensor_.local_pos_stats.is_active = true;
+    sensor_.local_velocity_stats.is_active = true;
+    sensor_.imu_stats.is_active = true;
+    sensor_.state_stats.is_active = true;
+    sensor_.uav_state_estimate_stats.is_active = true;
+    sensor_.vrpn_pose_stats.is_active = true;
+    sensor_.uav_state_estimator_state =
+        rigid_state_estimator_msgs::RigidStateEstimate::STATE_RUNNING;
+    sensor_.fcu_connected = true;
+    sensor_.z = 1.0;
+    sensor_.current_monotonic_s = mono_s;
+    test::receiveGroundBackendInputs(sensor_, now_);
+    ingestFcuConnection(sensor_, true, now_, mono_s);
+    {
+        const uint64_t ns = static_cast<uint64_t>(std::llround(now_ * 1e9));
+        ASSERT_EQ(ingestLocalPoseSample(sensor_, static_cast<uint32_t>(ns / 1000000000ULL),
+                                        static_cast<uint32_t>(ns % 1000000000ULL), now_,
+                                        0, 0, 1, 0, 0, 0, 1, mono_s),
+                  PoseIngressResult::AcceptedFresh);
+        ASSERT_EQ(ingestVrpnPoseSample(sensor_, static_cast<uint32_t>(ns / 1000000000ULL),
+                                       static_cast<uint32_t>(ns % 1000000000ULL), now_,
+                                       0, 0, 1, 0, 0, 0, 1, mono_s),
+                  PoseIngressResult::AcceptedFresh);
+    }
+    controller_ = std::make_unique<DroneController>(sensor_);
+    ControllerConfig cfg;
+    cfg.tracking_backend = TrackingBackend::PX4_LOCAL;
+    cfg.takeoff_altitude = 1.0;
+    cfg.safety.localization_delay_s = 0.0;
+    controller_->setConfig(cfg);
+
+    const auto step_steady = [&](double dt = 0.01) {
+        now_ += dt;
+        mono_s += dt;
+        sensor_.current_monotonic_s = mono_s;
+        test::receiveGroundBackendInputs(sensor_, now_);
+        ingestFcuConnection(sensor_, true, now_, mono_s);
+        const uint64_t ns = static_cast<uint64_t>(std::llround(now_ * 1e9));
+        ASSERT_EQ(ingestLocalPoseSample(sensor_, static_cast<uint32_t>(ns / 1000000000ULL),
+                                        static_cast<uint32_t>(ns % 1000000000ULL), now_,
+                                        0, 0, 1, 0, 0, 0, 1, mono_s),
+                  PoseIngressResult::AcceptedFresh);
+        ASSERT_EQ(ingestVrpnPoseSample(sensor_, static_cast<uint32_t>(ns / 1000000000ULL),
+                                       static_cast<uint32_t>(ns % 1000000000ULL), now_,
+                                       0, 0, 1, 0, 0, 0, 1, mono_s),
+                  PoseIngressResult::AcceptedFresh);
+        sensor_.local_pos_stats.is_new = sensor_.vrpn_pose_stats.is_new = true;
+        controller_->update(now_);
+        sensor_.local_pos_stats.is_new = sensor_.vrpn_pose_stats.is_new = false;
+        sensor_.state_stats.is_new = false;
+    };
+
+    step_steady();
+    ASSERT_EQ(state(), state_type::Ready);
+    ASSERT_TRUE(controller_->postCommand(FlightCommand::Takeoff, now_));
+    step_steady();
+    sensor_.fcu_mode = "ALTCTL";
+    for (int i = 0; i < 2; ++i) { sensor_.state_stats.is_new = true; step_steady(); }
+    sensor_.fcu_mode = "OFFBOARD";
+    sensor_.state_stats.is_new = true;
+    step_steady();
+    sensor_.fcu_armed = true;
+    sensor_.state_stats.is_new = true;
+    step_steady();
+    for (int i = 0; i < 6 && state() != state_type::Hover; ++i) {
+        step_steady();
+    }
+    ASSERT_EQ(state(), state_type::Hover);
+
+    // Push a VRPN sample whose target stamp (now_ + 0.02) is briefly ahead of local_history.
+    const double vrpn_stamp = now_ + 0.02;
+    const uint64_t v_ns = static_cast<uint64_t>(std::llround(vrpn_stamp * 1e9));
+    mono_s += 0.005;
+    sensor_.current_monotonic_s = mono_s;
+    ASSERT_EQ(ingestVrpnPoseSample(sensor_, static_cast<uint32_t>(v_ns / 1000000000ULL),
+                                   static_cast<uint32_t>(v_ns % 1000000000ULL), now_,
+                                   0.0, 0.0, 1.0, 0, 0, 0, 1, mono_s),
+              PoseIngressResult::AcceptedFresh);
+    // Wall clock jumps +10.0 s while monotonic advances only 0.01 s -> pending_vrpn_ MUST survive!
+    mono_s += 0.01;
+    sensor_.current_monotonic_s = mono_s;
+    controller_->update(now_ + 10.0);
+    // Matching local pose arrives 10 ms later on monotonic clock -> pairs cleanly with queued VRPN!
+    mono_s += 0.01;
+    sensor_.current_monotonic_s = mono_s;
+    ASSERT_EQ(ingestLocalPoseSample(sensor_, static_cast<uint32_t>(v_ns / 1000000000ULL),
+                                    static_cast<uint32_t>(v_ns % 1000000000ULL), now_ + 10.01,
+                                    0.0, 0.0, 1.0, 0, 0, 0, 1, mono_s),
+              PoseIngressResult::AcceptedFresh);
+    controller_->update(now_ + 10.01);
+    EXPECT_EQ(state(), state_type::Hover);
+    EXPECT_TRUE(controller_->getPositionDistance().available);
+    EXPECT_EQ(controller_->getPositionDistance().optical_seq, sensor_.vrpn_pose_seq);
+}
+
+TEST_F(PositionDistanceRuntimeTest, LandingTouchdownHonorsDefaultAndConfiguredGroundAltitude) {
+    start();
+    ASSERT_DOUBLE_EQ(controller_->getConfig().ground_altitude_m, 0.18);
+    enterFlightState(state_type::Hover);
+    ASSERT_TRUE(controller_->postCommand(FlightCommand::Land, now_));
+    tick();
+    ASSERT_EQ(state(), state_type::Landing);
+
+    // FS-150 resting marker height at z = 0.16 m (<= 0.18 m default) must request normal disarm.
+    sensor_.local_z = sensor_.vrpn_z = sensor_.z = 0.16;
+    sensor_.local_vz = sensor_.vz = 0.0;
+    bool disarm_sent = false;
+    for (int i = 0; i < 6; ++i) {
+        tick();
+        for (const auto& effect : controller_->flightEffects()) {
+            if (const auto* arm = std::get_if<FlightArmRequest>(&effect); arm && !arm->arm) {
+                disarm_sent = true;
+            }
+        }
+    }
+    EXPECT_TRUE(disarm_sent);
+}
+
+TEST_F(PositionDistanceRuntimeTest, PendingVrpnMixedClockDomainSampleDoesNotSubtractFromSteadyTick) {
+    start();
+    // Ingest a future-stamped VRPN sample WITHOUT monotonic receipt (domain-only rx_s = now_).
+    const uint64_t prev_seq = controller_->getPositionDistance().optical_seq;
+    const double queued_at = now_;
+    const uint64_t future_ns = static_cast<uint64_t>(std::llround((queued_at + 0.20) * 1e9));
+    ASSERT_EQ(ingestVrpnPoseSample(sensor_, static_cast<uint32_t>(future_ns / 1000000000ULL),
+                                   static_cast<uint32_t>(future_ns % 1000000000ULL), queued_at,
+                                   0.0, 0.0, 1.0, 0, 0, 0, 1, 0.0),
+              PoseIngressResult::AcceptedFresh);
+    const uint64_t queued_seq = sensor_.vrpn_pose_seq;
+    ASSERT_NE(queued_seq, prev_seq);
+    controller_->update(queued_at);
+    ASSERT_EQ(controller_->getPositionDistance().optical_seq, prev_seq);
+
+    // Later tick supplies steady clock (50.0 < queued_at = 100.0) and advances domain past 2.0 s stale budget.
+    // Because the queued sample has received_monotonic=false, expiry MUST use domain (now_ - rx_s > 2.0),
+    // NOT negative cross-epoch steady delta (50.0 - 100.0 = -50.0).
+    now_ = queued_at + 2.5;
+    sensor_.current_monotonic_s = 50.0;
+    controller_->update(now_);
+    EXPECT_FALSE(controller_->getPositionDistance().available);
+
+    // Now deliver matching local pose at future_ns: if the stale pending sample was NOT evicted,
+    // it would pair and report available=true with stale seq. Eviction keeps it unpaired.
+    ASSERT_EQ(ingestLocalPoseSample(sensor_, static_cast<uint32_t>(future_ns / 1000000000ULL),
+                                    static_cast<uint32_t>(future_ns % 1000000000ULL), now_ + 0.01,
+                                    0.0, 0.0, 1.0, 0, 0, 0, 1, 0.0),
+              PoseIngressResult::AcceptedFresh);
+    sensor_.current_monotonic_s = 50.01;
+    controller_->update(now_ + 0.01);
+    EXPECT_FALSE(controller_->getPositionDistance().available);
+}
+
+TEST_F(PositionDistanceRuntimeTest, AccSaturationCommandClampDecoupledFromEmergencyThreshold) {
+    start();
+    const auto cfg = controller_->getConfig();
+    ASSERT_DOUBLE_EQ(cfg.safety.acc_saturation_xy, 6.0);
+    ASSERT_DOUBLE_EQ(cfg.safety.acc_saturation_z, 4.5);
+    ASSERT_DOUBLE_EQ(cfg.safety.emergencyAccXy(), 10.0);
+    ASSERT_DOUBLE_EQ(cfg.safety.emergencyAccZ(), 8.0);
+    enterFlightState(state_type::Hover);
+
+    // Normal clipped demand (6.0 m/s^2 XY, 4.5 m/s^2 Z) or agile transient (9.0 XY, 6.0 Z)
+    // stays below emergencyAcc (10.0 / 8.0) and MUST NOT trip emergency landing.
+    controller_->getSetpoint().type_mask = kDefaultPvaLocalTypeMask;
+    controller_->getSetpoint().ax = 9.0;
+    controller_->getSetpoint().az = 6.0;
+    controller_->onFreshImu();
+    tick();
+    EXPECT_EQ(state(), state_type::Hover);
+
+    // Demand above emergency threshold (10.5 > 10.0 m/s^2) still trips SaturationXY emergency.
+    controller_->getSetpoint().ax = 10.5;
+    controller_->onFreshImu();
+    tick();
+    EXPECT_EQ(state(), state_type::Landing);
+    EXPECT_EQ(controller_->getLastSafetyTrigger().reason, "acc_saturation_xy_demand");
 }
 
 }  // namespace

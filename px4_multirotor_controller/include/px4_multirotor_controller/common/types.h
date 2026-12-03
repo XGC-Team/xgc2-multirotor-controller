@@ -85,6 +85,7 @@ struct ControllerConfig {
         hover_thrust_estimator::HoverThrustEstimatorConfig estimator{};
     } hover_thrust;
     double takeoff_altitude{1.5};  // 起飞目标高度（米）
+    double ground_altitude_m{0.18};  // 着陆触地判定高度阈值（米，适配物理刚体标记静置高度）
     bool skip_takeoff_init_disarm{false};  // 是否跳过起飞初始化阶段的 DISARM 与 ALTCTL 安全门
     double planning_period{0.1};  // MPC 离散规划周期（秒），默认 10Hz
 
@@ -190,11 +191,11 @@ struct ControllerConfig {
         // 传感器超时阈值（秒）
         double timeout_local_pos{1.0};
         double timeout_local_velocity{1.0};
-        double timeout_imu{0.5};
+        double timeout_imu{1.5};
         double timeout_state{2.0};
 
         // 位置跳变检测（安全检查）
-        double position_jump_threshold{0.3};  // 位置跳变阈值（米）
+        double position_jump_threshold{1.0};  // 位置跳变阈值（米）
 
         // 通信质量阈值
         double max_dt_local_pos{0.2};  // 最大帧间隔（秒）
@@ -217,10 +218,10 @@ struct ControllerConfig {
         WorldControlBounds mocap_gross_bounds{-100.0, 100.0, -50.0, 50.0, -5.0, 10.0};
         double localization_delay_s{0.0};
         double max_aligned_position_error_m{0.70};
-        double max_aligned_yaw_error_rad{20.0 * 3.14159265358979323846 / 180.0};
+        double max_aligned_yaw_error_rad{45.0 * 3.14159265358979323846 / 180.0};
         int aligned_pose_error_persist_count{2};
         double max_pairing_gap_s{0.100};
-        double paired_local_pv_timeout_s{0.15};
+        double paired_local_pv_timeout_s{0.50};
         double paired_pva_reference_grace_periods{3.0};
         double max_paired_pva_dropout_s{0.50};
 
@@ -228,9 +229,18 @@ struct ControllerConfig {
         double max_velocity_xy{5.0};
         double max_velocity_z{2.0};
 
-        // 控制饱和检测（m/s²）
-        double acc_saturation_xy{4.0};
-        double acc_saturation_z{3.0};
+        // 控制饱和限幅（Custom1 指令限幅，m/s²）与独立紧急保护阈值（HealthMonitor，m/s²）
+        double acc_saturation_xy{6.0};
+        double acc_saturation_z{4.5};
+        double emergency_acc_xy{10.0};
+        double emergency_acc_z{8.0};
+
+        double emergencyAccXy() const {
+            return std::max(emergency_acc_xy, acc_saturation_xy);
+        }
+        double emergencyAccZ() const {
+            return std::max(emergency_acc_z, acc_saturation_z);
+        }
 
         // 状态估计不可用需要持续多久才触发安全事件（秒）
         double state_estimate_unusable_trip_delay{0.15};
@@ -540,6 +550,7 @@ struct SensorData {
         double stamp_s{0.0};
         double rx_s{0.0};
         double monotonic_rx_s{0.0};
+        bool received_monotonic{false};
         bool has_header_stamp{false};
         bool clock_reset{false};
         double x{0.0}, y{0.0}, z{0.0};

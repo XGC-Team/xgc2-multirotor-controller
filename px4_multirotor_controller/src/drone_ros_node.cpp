@@ -245,8 +245,9 @@ void DroneRosNode::loadControllerConfig() {
                 ROS_INFO("%s", text.c_str());
         },
         false);
-    const ControllerConfig config =
-        readControllerConfig(parameters, ros1_utils::currentNameFromNamespacePrefix("/uav"));
+    const ControllerConfig config = readControllerConfig(
+        parameters, ros1_utils::currentNameFromNamespacePrefix("/uav"),
+        [this](const std::string& topic) { return nh_.resolveName(topic); });
     const std::string tracking_backend =
         config.tracking_backend == TrackingBackend::NMPC
             ? "nmpc"

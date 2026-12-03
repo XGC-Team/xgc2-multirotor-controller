@@ -195,9 +195,14 @@ void LandingState::updateTouchdownConfirmation() {
         return;
     }
 
+    const double configured_ground_altitude = controller_.getConfig().ground_altitude_m;
+    const double ground_altitude =
+        (std::isfinite(configured_ground_altitude) && configured_ground_altitude > 0.0)
+            ? configured_ground_altitude
+            : DEFAULT_GROUND_ALTITUDE;
     const bool velocity_settled =
         std::abs(sensor_checks::worldVz(sensor_data, backend)) <= TOUCHDOWN_VELOCITY_THRESHOLD;
-    const bool altitude_settled = sensor_checks::worldZ(sensor_data, backend) <= GROUND_ALTITUDE;
+    const bool altitude_settled = sensor_checks::worldZ(sensor_data, backend) <= ground_altitude;
     if (!velocity_settled || !altitude_settled) {
         confirmed_landed_frames_ = 0;
         return;

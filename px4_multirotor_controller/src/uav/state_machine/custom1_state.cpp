@@ -83,7 +83,7 @@ double Custom1State::acquisitionDeadline(const ControllerConfig& config) const {
             *stage.steady_stage_start_s : stage.planning_time.toSecAtOrAfter();
         start = std::max(start, std::min(activation, acquisition_start_s_ + kMaxPlannerStagingLeadS));
     }
-    return controllerDueAt(start, std::max(2.0, 4.0 * config.safety.max_paired_pva_dropout_s));
+    return controllerDueAt(start, std::max(6.0, 4.0 * config.safety.max_paired_pva_dropout_s));
 }
 
 std::optional<double> Custom1State::nextWake() const {

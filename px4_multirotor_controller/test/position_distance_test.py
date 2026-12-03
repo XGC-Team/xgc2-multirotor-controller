@@ -103,6 +103,7 @@ struct SensorData {
     struct PoseSample {
         uint64_t seq{0}, stamp_ns{0};
         double stamp_s{0}, rx_s{0}, monotonic_rx_s{0};
+        bool received_monotonic{false};
         bool has_header_stamp{false};
         bool clock_reset{false};
         double x{0}, y{0}, z{0}, qx{0}, qy{0}, qz{0}, qw{1};
@@ -119,19 +120,22 @@ struct SensorData {
 struct ControllerConfig {
     std::string pose_source{"simulation"};
     TrackingBackend tracking_backend{TrackingBackend::PX4_LOCAL};
+    bool enable_yaw_control{false};
     struct Safety {
         std::optional<WorldBoundary> world_boundary;
         bool require_control_velocity_bounds{false};
-        double pose_stale_timeout_s{2.0}, timeout_imu{0.5}, max_dt_imu{0.1};
+        double pose_stale_timeout_s{2.0}, timeout_imu{1.5}, max_dt_imu{0.1};
         WorldControlBounds mocap_gross_bounds{-100.0, 100.0, -50.0, 50.0, -5.0, 10.0};
         double localization_delay_s{0.0};
         double max_aligned_position_error_m{0.70};
-        double max_aligned_yaw_error_rad{20.0 * 3.14159265358979323846 / 180.0};
+        double max_aligned_yaw_error_rad{45.0 * 3.14159265358979323846 / 180.0};
         int aligned_pose_error_persist_count{2};
         double max_pairing_gap_s{0.100}, max_dt_local_pos{0.2};
-        double paired_local_pv_timeout_s{0.15};
+        double paired_local_pv_timeout_s{0.50};
         double max_velocity_xy{5}, max_velocity_z{2};
-        double acc_saturation_xy{3}, acc_saturation_z{3}, state_estimate_unusable_trip_delay{.15};
+        double acc_saturation_xy{6}, acc_saturation_z{4.5}, emergency_acc_xy{10}, emergency_acc_z{8}, state_estimate_unusable_trip_delay{.15};
+        double emergencyAccXy() const { return std::max(emergency_acc_xy, acc_saturation_xy); }
+        double emergencyAccZ() const { return std::max(emergency_acc_z, acc_saturation_z); }
     } safety;
 };
 constexpr uint16_t kIgnoreAfxBit{64}, kIgnoreAfyBit{128}, kIgnoreAfzBit{256}, kForceBit{512};
@@ -143,12 +147,14 @@ struct DroneController {
     FlightState current_state{FlightState::Ready};
     double now{100.0};
     std::vector<FlightSignal> signals;
+    unsigned warn_count{0};
     void emitFlightSignal(FlightSignal signal) { signals.push_back(signal); }
     FlightState flightState() const { return current_state; }
     const SensorData& getSensorData() const { return sensor; }
     const ControllerConfig& getConfig() const { return config; }
     const Setpoint& getSetpoint() const { return setpoint; }
     double getCurrentTime() const { return now; }
+    template<class... Args> void logWarn(const char*, Args...) { ++warn_count; }
     template<class... Args> void logError(const char*, Args...) const {}
 };
 namespace event_type {
@@ -280,17 +286,29 @@ void testAligned50MsAnd0MsPairingAndClosedThreshold() {
     fg.pushVrpn(100.00, 1.41, 0.0, 1.0);
     fg.tick(100.00);
     assert(fg.getPositionDistance().exceeded && fg.controller.signals.empty());
-    // Two 25 degree disagreements are diagnostic while within the sustained-fault budget.
+    // Two 50 degree disagreements (> 45 deg default) are diagnostic while within the sustained-fault budget,
+    // and with enable_yaw_control=false log throttled warning only (never emit AlignedPoseError).
     Fixture fy;
-    const double yaw25 = 25.0 * 3.14159265358979323846 / 180.0;
-    fy.pushLocal(100.00, 0.0, 0.0, 1.0, 0, 0, 0, 1);
-    fy.pushVrpn(100.00, 0.0, 0.0, 1.0, 0, 0, std::sin(yaw25 * 0.5), std::cos(yaw25 * 0.5));
-    fy.tick(100.00);
+    const double yaw50 = 50.0 * 3.14159265358979323846 / 180.0;
+    for (int i = 0; i <= 50; ++i) {
+        const double t = 100.00 + i * 0.05;
+        fy.pushLocal(t, 0.0, 0.0, 1.0, 0, 0, 0, 1);
+        fy.pushVrpn(t, 0.0, 0.0, 1.0, 0, 0, std::sin(yaw50 * 0.5), std::cos(yaw50 * 0.5));
+        fy.tick(t);
+    }
     assert(fy.getPositionDistance().yaw_exceeded && fy.controller.signals.empty());
-    fy.pushLocal(100.05, 0.0, 0.0, 1.0, 0, 0, 0, 1);
-    fy.pushVrpn(100.05, 0.0, 0.0, 1.0, 0, 0, std::sin(yaw25 * 0.5), std::cos(yaw25 * 0.5));
-    fy.tick(100.05);
-    assert(fy.getPositionDistance().yaw_exceeded && fy.controller.signals.empty());
+    assert(fy.controller.warn_count >= 1U && fy.controller.warn_count <= 4U);
+    // With enable_yaw_control=true, sustained > 45 deg mismatch emits AlignedPoseError.
+    Fixture fye;
+    fye.controller.config.enable_yaw_control = true;
+    for (int i = 0; i <= 45; ++i) {
+        const double t = 100.00 + i * 0.05;
+        fye.pushLocal(t, 0.0, 0.0, 1.0, 0, 0, 0, 1);
+        fye.pushVrpn(t, 0.0, 0.0, 1.0, 0, 0, std::sin(yaw50 * 0.5), std::cos(yaw50 * 0.5));
+        fye.tick(t);
+    }
+    assert(fye.getPositionDistance().yaw_exceeded);
+    assert(!fye.controller.signals.empty() && fye.controller.signals.back() == FlightSignal::AlignedPoseError);
 }
 void testPerAxisJumpDiagonalAndNormalizedQuatAndLocalJump() {
     Fixture f;
@@ -350,6 +368,7 @@ void testClockResetConsolidatedToIngressFlag() {
         s.stamp_s = static_cast<double>(stamp_ns) * 1e-9;
         s.rx_s = rx_s;
         s.monotonic_rx_s = rx_s;
+        s.received_monotonic = true;
         s.has_header_stamp = has_stamp;
         s.clock_reset = clock_reset;
         pushPoseSample(f.controller.sensor.vrpn_pose_ring, s);
@@ -396,6 +415,7 @@ void testClockResetConsolidatedToIngressFlag() {
     loc_reset.stamp_s = 50.02;
     loc_reset.rx_s = 100.10;
     loc_reset.monotonic_rx_s = 100.10;
+    loc_reset.received_monotonic = true;
     loc_reset.has_header_stamp = true;
     loc_reset.clock_reset = true;
     pushPoseSample(f.controller.sensor.local_pose_ring, loc_reset);
@@ -469,8 +489,15 @@ class PositionDistanceTest(unittest.TestCase):
         for name in ["px4_local_1m.yaml", "dfbc_local_1m.yaml", "uav_nmpc.yaml"]:
             text = (PACKAGE / "config" / name).read_text()
             data = yaml.safe_load(text)
-            self.assertEqual(data.get("pose_source"), "simulation", name)
-            self.assertEqual(data.get("safety", {}).get("max_aligned_yaw_error_deg"), 20.0, name)
+            self.assertEqual(data.get("pose_source"), "", name)
+            self.assertEqual(data.get("position_jump_threshold"), 1.5, name)
+            self.assertEqual(data.get("safety", {}).get("max_aligned_yaw_error_deg"), 45.0, name)
+            self.assertEqual(data.get("acc_saturation_xy"), 6.0, name)
+            self.assertEqual(data.get("acc_saturation_z"), 4.5, name)
+            self.assertEqual(data.get("safety", {}).get("emergency_acc_xy"), 10.0, name)
+            self.assertEqual(data.get("safety", {}).get("emergency_acc_z"), 8.0, name)
+            self.assertEqual(data.get("ground_altitude_m"), 0.18, name)
+            self.assertEqual(data.get("safety", {}).get("paired_local_pv_timeout_s"), 0.50, name)
             self.assertNotIn("vrpn_pose_topic", data, name)
             self.assertNotIn("/vrpn_client_node/", text, name)
 

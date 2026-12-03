@@ -23,8 +23,8 @@ inline bool isPoseIngressAccepted(PoseIngressResult result) {
 }
 
 constexpr double kPoseClockJumpToleranceS = 0.50;
-constexpr double kMocapReacquisitionMaxLocalAgeS = 0.100;
-constexpr double kOpticalObservationGapS = 0.200;
+constexpr double kMocapReacquisitionMaxLocalAgeS = 0.250;
+constexpr double kOpticalObservationGapS = 0.400;
 constexpr double kPoseMaxRegressedReanchorWindowS = 0.50;
 constexpr size_t kPoseMinRegressedAdvancingFrames = SensorData::PoseEpochCandidate::kMinFrames;
 
@@ -269,9 +269,9 @@ inline PoseIngressResult ingestLocalPoseSample(SensorData& sensor, uint32_t stam
     const bool has_header_stamp = (stamp_sec != 0U || stamp_nsec != 0U);
     const uint64_t stamp_ns =
         static_cast<uint64_t>(stamp_sec) * 1000000000ULL + static_cast<uint64_t>(stamp_nsec);
-    const double liveness_rx =
-        (std::isfinite(monotonic_rx_sec) && monotonic_rx_sec > 0.0) ? monotonic_rx_sec : rx_sec;
-    const auto& last_liveness_rx = sensor.last_valid_local_rx_monotonic_s.has_value()
+    const bool has_monotonic_rx = std::isfinite(monotonic_rx_sec) && monotonic_rx_sec > 0.0;
+    const double liveness_rx = has_monotonic_rx ? monotonic_rx_sec : rx_sec;
+    const auto& last_liveness_rx = has_monotonic_rx && sensor.last_valid_local_rx_monotonic_s.has_value()
                                        ? sensor.last_valid_local_rx_monotonic_s
                                        : sensor.last_valid_local_rx_s;
     const PoseIngressResult result = evaluatePoseFreshnessAndReanchor(
@@ -288,7 +288,8 @@ inline PoseIngressResult ingestLocalPoseSample(SensorData& sensor, uint32_t stam
     sample.stamp_ns = stamp_ns;
     sample.stamp_s = static_cast<double>(stamp_sec) + static_cast<double>(stamp_nsec) * 1e-9;
     sample.rx_s = rx_sec;
-    sample.monotonic_rx_s = liveness_rx;
+    sample.monotonic_rx_s = has_monotonic_rx ? monotonic_rx_sec : 0.0;
+    sample.received_monotonic = has_monotonic_rx;
     sample.has_header_stamp = has_header_stamp;
     sample.clock_reset = (result == PoseIngressResult::AcceptedClockReset);
     sample.x = x;
@@ -360,10 +361,11 @@ inline PoseIngressResult ingestVrpnPoseSample(SensorData& sensor, uint32_t stamp
                                               uint32_t stamp_nsec, double rx_sec, double x,
                                               double y, double z, double qx, double qy,
                                               double qz, double qw,
-                                              double monotonic_rx_sec = 0.0) {
+                                              double monotonic_rx_sec = 0.0,
+                                              double position_jump_threshold = 1.0) {
     using Kind = SensorData::MocapRejection::Kind;
-    const double liveness_rx =
-        (std::isfinite(monotonic_rx_sec) && monotonic_rx_sec > 0.0) ? monotonic_rx_sec : rx_sec;
+    const bool has_monotonic_rx = std::isfinite(monotonic_rx_sec) && monotonic_rx_sec > 0.0;
+    const double liveness_rx = has_monotonic_rx ? monotonic_rx_sec : rx_sec;
     if (!isValidSe3Pose(x, y, z, qx, qy, qz, qw)) {
         noteMocapRejection(sensor, Kind::Invalid, liveness_rx, 1.0, 0.0, x, y, z);
         ++sensor.vrpn_pose_invalid_count;
@@ -411,7 +413,13 @@ inline PoseIngressResult ingestVrpnPoseSample(SensorData& sensor, uint32_t stamp
             return 2.0 * std::acos(std::clamp(std::abs(dot), 0.0, 1.0));
         };
         constexpr double rad = 3.14159265358979323846 / 180.0;
-        const auto max_position = [](double seconds) { return 1.0 + 6.0 * seconds; };
+        const double base_position_jump =
+            (std::isfinite(position_jump_threshold) && position_jump_threshold > 0.0)
+                ? position_jump_threshold
+                : 1.0;
+        const auto max_position = [base_position_jump](double seconds) {
+            return base_position_jump + 6.0 * seconds;
+        };
         const auto max_angle = [rad](double seconds) {
             return std::max(15.0, 10.0 + 300.0 * seconds) * rad;
         };
@@ -427,9 +435,11 @@ inline PoseIngressResult ingestVrpnPoseSample(SensorData& sensor, uint32_t stamp
         const double pos_limit = max_position(comparison_dt);
         const double att_limit = max_angle(comparison_dt);
         if (reacquiring || travel > pos_limit || rotation > att_limit) {
-            const auto& local_rx = sensor.last_valid_local_rx_monotonic_s
+            const auto& local_rx = has_monotonic_rx && sensor.last_valid_local_rx_monotonic_s
                                      ? sensor.last_valid_local_rx_monotonic_s : sensor.last_valid_local_rx_s;
-            const double since_good = liveness_rx - good.monotonic_rx_s;
+            const double since_good = (has_monotonic_rx && good.received_monotonic)
+                                          ? (monotonic_rx_sec - good.monotonic_rx_s)
+                                          : (rx_sec - good.rx_s);
             const bool plausible = since_good > 0.0 &&
                 travel <= max_position(since_good) && rotation <= max_angle(since_good);
             const bool fresh_local = !sensor.local_pose_invalid && sensor.local_pos_stats.is_active &&
@@ -439,15 +449,29 @@ inline PoseIngressResult ingestVrpnPoseSample(SensorData& sensor, uint32_t stamp
                 displacement(sensor.local_x, sensor.local_y, sensor.local_z) <= pos_limit &&
                 angle(sensor.local_qx, sensor.local_qy, sensor.local_qz, sensor.local_qw) <= att_limit;
             const auto& prev = sensor.optical_reacquisition;
-            const bool optical_agrees = !fresh_local && prev && liveness_rx > prev->monotonic_rx_s &&
-                liveness_rx - prev->monotonic_rx_s <= kPoseMaxRegressedReanchorWindowS &&
-                displacement(prev->x, prev->y, prev->z) <= pos_limit &&
-                angle(prev->qx, prev->qy, prev->qz, prev->qw) <= att_limit;
-            if (!plausible || (!reacquiring && !sensor.mocap_rejection.count) ||
-                (!local_agrees && !optical_agrees)) {
+            // Accept 2 consistent optical frames on post-gap recovery without an EKF
+            // local-veto lock, so drifted EKF cannot reject recovering optical mocap.
+            const bool prev_monotonic = prev && has_monotonic_rx && prev->received_monotonic;
+            const bool optical_advancing =
+                prev && (prev_monotonic ? (monotonic_rx_sec > prev->monotonic_rx_s)
+                                        : (rx_sec > prev->rx_s));
+            const double optical_dt =
+                optical_advancing ? (prev_monotonic ? (monotonic_rx_sec - prev->monotonic_rx_s)
+                                                    : (rx_sec - prev->rx_s))
+                                  : 0.0;
+            const bool optical_agrees = optical_advancing &&
+                optical_dt <= kPoseMaxRegressedReanchorWindowS &&
+                displacement(prev->x, prev->y, prev->z) <= max_position(optical_dt) &&
+                angle(prev->qx, prev->qy, prev->qz, prev->qw) <= max_angle(optical_dt);
+            const bool recovered_by_optical = reacquiring && optical_agrees;
+            const bool recovered_by_local =
+                plausible && (reacquiring || sensor.mocap_rejection.count > 0U) && local_agrees;
+            if (!recovered_by_optical && !recovered_by_local) {
                 if (reacquiring) {
                     SensorData::PoseSample candidate{};
-                    candidate.monotonic_rx_s = liveness_rx;
+                    candidate.rx_s = rx_sec;
+                    candidate.monotonic_rx_s = has_monotonic_rx ? monotonic_rx_sec : 0.0;
+                    candidate.received_monotonic = has_monotonic_rx;
                     candidate.x = x; candidate.y = y; candidate.z = z;
                     candidate.qx = qx; candidate.qy = qy; candidate.qz = qz; candidate.qw = qw;
                     sensor.optical_reacquisition = candidate;
@@ -467,7 +491,8 @@ inline PoseIngressResult ingestVrpnPoseSample(SensorData& sensor, uint32_t stamp
     sample.stamp_ns = stamp_ns;
     sample.stamp_s = static_cast<double>(stamp_sec) + static_cast<double>(stamp_nsec) * 1e-9;
     sample.rx_s = rx_sec;
-    sample.monotonic_rx_s = liveness_rx;
+    sample.monotonic_rx_s = has_monotonic_rx ? monotonic_rx_sec : 0.0;
+    sample.received_monotonic = has_monotonic_rx;
     sample.has_header_stamp = has_header_stamp;
     sample.clock_reset = sensor.vrpn_pending_clock_reset;
     sensor.vrpn_pending_clock_reset = false;

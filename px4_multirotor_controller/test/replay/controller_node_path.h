@@ -198,7 +198,7 @@ class NodePath {
         config.local_type_mask = 3072;
         config.dfbc.acceleration_correction_enabled = true;
         config.nmpc.hover_thrust_enabled = true;
-        config.safety.position_jump_threshold = 100.0;
+        config.safety.position_jump_threshold = 1.5;
         config.safety.max_velocity_xy = 1000.0;
         config.safety.max_velocity_z = 1000.0;
         config.safety.acc_saturation_xy = 1000.0;
@@ -320,7 +320,8 @@ class NodePath {
                         sensor_, m.header.stamp.sec, m.header.stamp.nsec, now,
                         m.pose.position.x, m.pose.position.y, m.pose.position.z,
                         m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z,
-                        m.pose.orientation.w))) {
+                        m.pose.orientation.w, 0.0,
+                        controller_.getConfig().safety.position_jump_threshold))) {
                     record_track(r.kind);
                 }
                 break;

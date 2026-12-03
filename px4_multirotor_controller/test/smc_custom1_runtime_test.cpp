@@ -472,6 +472,7 @@ TEST_F(SmcCustom1RuntimeTest, F11a_ExpiredPairLeavesPlannerFeedforwardActiveUnti
         const auto initial = controller_->getSetpoint();
         ASSERT_GT(std::abs(initial.ax), 0.01);  // Valid paired feedback corrects velocity error.
         double last_plan = t0;
+        ASSERT_DOUBLE_EQ(config_.safety.paired_local_pv_timeout_s, 0.50);
         for (int i = 0; i < 100; ++i) {
             if (i % 5 == 0) {
                 last_plan = now_;
@@ -479,7 +480,7 @@ TEST_F(SmcCustom1RuntimeTest, F11a_ExpiredPairLeavesPlannerFeedforwardActiveUnti
             }
             tick();
             ASSERT_EQ(state(), state_type::Custom1);
-            if (now_ < t0 + 0.20) continue;
+            if (now_ < t0 + config_.safety.paired_local_pv_timeout_s + 0.05) continue;
             const auto& cmd = controller_->getSetpoint();
             EXPECT_EQ(cmd.type_mask, kDefaultPvaLocalTypeMask);
             EXPECT_DOUBLE_EQ(cmd.vx, 0.5);
@@ -1653,14 +1654,15 @@ TEST_F(SmcCustom1RuntimeTest, W1_5_W1_6_SmoothC1GraceBrakingAndUnarmedFrozenHove
     EXPECT_GT(std::abs(waiting_cmd.position_cmd.x - sensor_.local_x), 0.3);
 
     double t = t_enter + 0.05;
-    for (int step = 0; step < 300 && state() == state_type::Custom1; ++step) {
+    for (int step = 0; step < 1000 && state() == state_type::Custom1; ++step) {
         const auto due = controller_->nextWake();
         ASSERT_TRUE(due);
         t = *due;
         at(t);
     }
     EXPECT_EQ(state(), state_type::Hover);
-    EXPECT_LE(t - t_enter, 2.2);
+    EXPECT_GE(t - t_enter, 5.95);
+    EXPECT_LE(t - t_enter, 6.2);
 
     // Part 2 (W1-5 & W1-2): Smooth C^1 grace braking has continuous entry/exit acceleration and
     // clamps/holds hover if grace projection would leave control_bounds.
@@ -2315,6 +2317,76 @@ TEST_F(SmcCustom1RuntimeTest, RegA_DelayedFirstSetpointAfterCustom1EntersAndTrac
     ASSERT_TRUE(phys_out.position);
     EXPECT_EQ(phys_out.position_cmd.type_mask, kDefaultPvaLocalTypeMask);
     EXPECT_NEAR(phys_out.position_cmd.x, 0.04, 1e-6);
+}
+
+TEST_F(SmcCustom1RuntimeTest, AcquisitionDeadlineExceedsTimedStartLeadSixSeconds) {
+    // Timed Start (acdd425f) uses a 3.2-3.5 s lead before the first setpoint arrives.
+    // Custom1 acquisitionDeadline MUST be >= 6.0 s so empty-buffer Custom1 holds safe hover
+    // across 3.5-5.5 s, tracks cleanly if a setpoint arrives at 3.6 s, and only exits after >= 6.0 s.
+    for (const auto backend : {TrackingBackend::PVA_SMC, TrackingBackend::PX4_LOCAL}) {
+        SCOPED_TRACE(static_cast<int>(backend));
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 200.0;
+        start(backend);
+        enterHover();
+        const double t_enter = now_;
+        if (usesPairedPvaTracking(backend)) {
+            sensor_.paired_local_pv = SensorData::LocalPv{
+                Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+                t_enter, Time(t_enter).toNSec(), sensor_.local_pv_generation, 0.0};
+        }
+        ASSERT_FALSE(controller_->mpcTrajectoryBuffer().active().is_valid);
+        ASSERT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+
+        // Hold across 3.5 s and 5.5 s (well beyond old 2.0 s deadline and acdd425f 3.5 s lead).
+        for (double dt = 0.5; dt <= 5.5 + 1e-6; dt += 0.5) {
+            if (usesPairedPvaTracking(backend)) {
+                sensor_.paired_local_pv = SensorData::LocalPv{
+                    Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+                    t_enter + dt, Time(t_enter + dt).toNSec(), sensor_.local_pv_generation, 0.0};
+            }
+            at(t_enter + dt);
+            ASSERT_EQ(state(), state_type::Custom1) << "premature exit at dt=" << dt;
+            EXPECT_EQ(controller_->getSetpoint().type_mask, kHoverPositionVelocityTypeMask);
+        }
+
+        // At 6.01 s (>= 6.0 s acquisitionDeadline) with still no setpoint, exits cleanly to Hover.
+        at(t_enter + 6.01);
+        EXPECT_EQ(state(), state_type::Hover);
+    }
+
+    // Also verify delayed first setpoint arriving at +3.6 s takes over smoothly without timing out.
+    sensor_ = SensorData{};
+    SetUp();
+    now_ = 300.0;
+    start(TrackingBackend::PVA_SMC);
+    enterHover();
+    const double t_enter = now_;
+    sensor_.paired_local_pv = SensorData::LocalPv{
+        Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+        t_enter, Time(t_enter).toNSec(), sensor_.local_pv_generation, 0.0};
+    request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+    ASSERT_EQ(state(), state_type::Custom1);
+    for (double dt = 0.5; dt <= 3.5 + 1e-6; dt += 0.5) {
+        sensor_.paired_local_pv = SensorData::LocalPv{
+            Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+            t_enter + dt, Time(t_enter + dt).toNSec(), sensor_.local_pv_generation, 0.0};
+        at(t_enter + dt);
+        ASSERT_EQ(state(), state_type::Custom1);
+    }
+    const double t_first = t_enter + 3.6;
+    sensor_.paired_local_pv = SensorData::LocalPv{
+        Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+        t_first, Time(t_first).toNSec(), sensor_.local_pv_generation, 0.0};
+    cache(Time(t_first), Time(t_first), Eigen::Vector3d(0.05, 0.0, 1.0),
+          Eigen::Vector3d(0.4, 0.0, 0.0), Eigen::Vector3d(0.0, 0.0, 0.0));
+    at(t_first);
+    EXPECT_EQ(state(), state_type::Custom1);
+    EXPECT_EQ(controller_->getSetpoint().type_mask, kDefaultPvaLocalTypeMask);
+    EXPECT_NEAR(controller_->getSetpoint().vx, 0.4, 1e-6);
 }
 
 }  // namespace

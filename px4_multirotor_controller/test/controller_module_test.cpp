@@ -237,7 +237,7 @@ TEST(ControllerModuleConfig, AbsentKeysKeepTheValuesOfTheOwningProfile) {
     EXPECT_DOUBLE_EQ(c.takeoff_altitude, 2.3);
     EXPECT_EQ(c.tracking_backend, pmc::TrackingBackend::PX4_LOCAL);
     EXPECT_EQ(c.local_type_mask, 3072U);
-    EXPECT_DOUBLE_EQ(c.safety.position_jump_threshold, 100.0);
+    EXPECT_DOUBLE_EQ(c.safety.position_jump_threshold, 1.5);
     EXPECT_TRUE(c.dfbc.acceleration_correction_enabled);
     EXPECT_TRUE(c.nmpc.hover_thrust_enabled);
 }
@@ -305,7 +305,7 @@ TEST_F(ControllerModuleTest, StartDisablesThePumpAndRequestsTheInitialTurn) {
 
 TEST_F(ControllerModuleTest, NativeImuEventTriggersExistingSaturationWithoutEmptyTicks) {
     open(config(std::string(kFlightConfig) + ", \"tracking_backend\": \"px4_local\", "
-                "\"acc_saturation_xy\": 1.0"));
+                "\"acc_saturation_xy\": 1.0, \"safety\": {\"emergency_acc_xy\": 1.0}"));
     ASSERT_TRUE(reach("Ready", 3.0));
     xgc2_px4_command_v1 command{};
     std::strcpy(command.text, "takeoff");
@@ -764,6 +764,30 @@ TEST_F(ControllerModuleTest, YawSmootherWorksThroughNativeModuleConfigAndTransit
     EXPECT_NE(vehicle_->last_setpoint.type_mask & pmc::kIgnoreYawBit, 0U);
     EXPECT_NE(vehicle_->last_setpoint.type_mask & pmc::kIgnoreYawRateBit, 0U);
     EXPECT_DOUBLE_EQ(vehicle_->last_setpoint.yaw_rate, 0.0);
+    EXPECT_FALSE(vehicle_->failed);
+}
+
+TEST_F(ControllerModuleTest, ShippedProfileRejectsIsolatedThreeMeterOpticalSpike) {
+    open(config(std::string(kFlightConfig) + ", \"tracking_backend\": \"px4_local\""));
+    ASSERT_TRUE(reach("Ready", 3.0));
+    xgc2_px4_command_v1 command{};
+    std::strcpy(command.text, "takeoff");
+    ASSERT_TRUE(host_->push("command", command, vehicle_->now()));
+    ASSERT_TRUE(reach("Hover", 20.0)) << vehicle_->state();
+
+    // Inject an isolated 3.0 m optical spike at dt=20 ms through the native module using
+    // shipped uav_nmpc.yaml (position_jump_threshold=1.5 m -> max_position(0.02)=1.62 m < 3.0 m).
+    // The spike MUST be rejected at ingress (must NOT enter aligned-pose history or trip Landing).
+    xgc2_px4_pose_v1 spike{};
+    const auto t_spike = vehicle_->now() + 20000000LL;
+    spike.stamp_sec = static_cast<uint32_t>(t_spike / 1000000000LL);
+    spike.stamp_nsec = static_cast<uint32_t>(t_spike % 1000000000LL);
+    spike.position[0] = 3.0;
+    spike.position[2] = vehicle_->altitude();
+    spike.orientation_xyzw[3] = 1.0;
+    ASSERT_TRUE(host_->push("vrpn_pose", spike, t_spike));
+    vehicle_->run(0.2);
+    EXPECT_EQ(vehicle_->state(), "Hover");
     EXPECT_FALSE(vehicle_->failed);
 }
 

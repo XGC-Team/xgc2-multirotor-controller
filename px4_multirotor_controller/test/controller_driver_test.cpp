@@ -228,9 +228,12 @@ TEST(ControllerStatistics, SystemStepsCannotExpireLivePoseOrExtendFrozenFeedback
     EXPECT_EQ(data.local_pos_stats.last_message_time, Time(1000.0));
     EXPECT_NEAR(sensor_checks::livenessDeadline(data, 1030.0, 1000.0, 30.0, 2.0), 1031.95, 1e-10);
 
-    // Wall time goes backwards with no new source stamps. The pair still expires on its TTL.
+    // Wall time goes backwards with no new source stamps. Pair survives 160 ms jitter (TTL = 0.50 s)
+    // and expires strictly past its 0.50 s monotonic TTL.
     const auto generation = data.local_pv_generation;
     driver.update(Time(970.0), Time(30.16));
+    EXPECT_TRUE(data.paired_local_pv);
+    driver.update(Time(970.0), Time(30.51));
     EXPECT_FALSE(data.paired_local_pv);
     EXPECT_GT(data.local_pv_generation, generation);
     EXPECT_TRUE(data.local_pos_stats.is_active);
@@ -285,7 +288,61 @@ TEST(ControllerConfiguration, OwningProfileValuesAndValidation) {
     EXPECT_EQ(config.pose_source, "simulation");
     EXPECT_EQ(config.vrpn_pose_topic, "pose");
     EXPECT_DOUBLE_EQ(config.safety.localization_delay_s, 0.0);
+    EXPECT_DOUBLE_EQ(config.safety.position_jump_threshold, 1.5);
+    EXPECT_DOUBLE_EQ(config.safety.acc_saturation_xy, 6.0);
+    EXPECT_DOUBLE_EQ(config.safety.acc_saturation_z, 4.5);
+    EXPECT_DOUBLE_EQ(config.safety.emergency_acc_xy, 10.0);
+    EXPECT_DOUBLE_EQ(config.safety.emergency_acc_z, 8.0);
+    EXPECT_NEAR(config.safety.max_aligned_yaw_error_rad * 180.0 / 3.14159265358979323846, 45.0, 1e-9);
+    EXPECT_DOUBLE_EQ(config.safety.paired_local_pv_timeout_s, 0.50);
+    EXPECT_DOUBLE_EQ(config.ground_altitude_m, 0.18);
 
+    // (A1-2) Shipped profile with omitted pose_source + vision_pose topic infers physical + 0.050s once.
+    auto vision_inferred_getter = [](const std::string& key, ControllerParameterValue& value) {
+        if (key == "world_boundary_json") { value = std::string("null"); return true; }
+        if (key == "vrpn_pose_topic") { value = std::string("mavros/vision_pose/pose"); return true; }
+        if (key == "ground_altitude_m") { value = 0.22; return true; }
+        return false;
+    };
+    auto inferred_config = readControllerConfig(ControllerParameters(vision_inferred_getter));
+    EXPECT_EQ(inferred_config.pose_source, "physical");
+    EXPECT_EQ(inferred_config.vrpn_pose_topic, "mavros/vision_pose/pose");
+    EXPECT_DOUBLE_EQ(inferred_config.safety.localization_delay_s, 0.050);
+    EXPECT_DOUBLE_EQ(inferred_config.ground_altitude_m, 0.22);
+
+    // (A1-2) ROS remap from generic "pose" to "/uav1/mavros/vision_pose/pose" infers physical once.
+    auto omitted_getter = [](const std::string& key, ControllerParameterValue& value) {
+        if (key == "world_boundary_json") { value = std::string("null"); return true; }
+        return false;
+    };
+    auto remapped_config = readControllerConfig(
+        ControllerParameters(omitted_getter), "",
+        [](const std::string& topic) {
+            return topic == "pose" ? std::string("/uav1/mavros/vision_pose/pose") : topic;
+        });
+    EXPECT_EQ(remapped_config.pose_source, "physical");
+    EXPECT_EQ(remapped_config.vrpn_pose_topic, "pose");
+    EXPECT_DOUBLE_EQ(remapped_config.safety.localization_delay_s, 0.050);
+
+    // (A1-2) Explicit simulation override with vision_pose topic keeps simulation + 0.0s (no split IMU policy).
+    auto explicit_sim_vision_getter = [](const std::string& key, ControllerParameterValue& value) {
+        if (key == "world_boundary_json") { value = std::string("null"); return true; }
+        if (key == "pose_source") { value = std::string("simulation"); return true; }
+        if (key == "vrpn_pose_topic") { value = std::string("mavros/vision_pose/pose"); return true; }
+        return false;
+    };
+    auto explicit_sim_cfg = readControllerConfig(ControllerParameters(explicit_sim_vision_getter));
+    EXPECT_EQ(explicit_sim_cfg.pose_source, "simulation");
+    EXPECT_EQ(explicit_sim_cfg.vrpn_pose_topic, "mavros/vision_pose/pose");
+    EXPECT_DOUBLE_EQ(explicit_sim_cfg.safety.localization_delay_s, 0.0);
+
+    // Omitted pose_source without vision_pose topic defaults safely to simulation without throwing.
+    auto omitted_config = readControllerConfig(ControllerParameters(omitted_getter, {}, false));
+    EXPECT_EQ(omitted_config.pose_source, "simulation");
+    EXPECT_EQ(omitted_config.vrpn_pose_topic, "pose");
+    EXPECT_DOUBLE_EQ(omitted_config.safety.localization_delay_s, 0.0);
+
+    // Explicit physical override + explicit delay override.
     auto physical_getter = [](const std::string& key, ControllerParameterValue& value) {
         if (key == "world_boundary_json") { value = std::string("null"); return true; }
         if (key == "pose_source") { value = std::string("physical"); return true; }
@@ -296,12 +353,47 @@ TEST(ControllerConfiguration, OwningProfileValuesAndValidation) {
     EXPECT_EQ(physical_config.vrpn_pose_topic, "mavros/vision_pose/pose");
     EXPECT_DOUBLE_EQ(physical_config.safety.localization_delay_s, 0.050);
 
+    auto physical_delay_getter = [](const std::string& key, ControllerParameterValue& value) {
+        if (key == "world_boundary_json") { value = std::string("null"); return true; }
+        if (key == "pose_source") { value = std::string("physical"); return true; }
+        if (key == "safety/localization_delay_s") { value = 0.075; return true; }
+        return false;
+    };
+    auto physical_delay_cfg = readControllerConfig(ControllerParameters(physical_delay_getter));
+    EXPECT_EQ(physical_delay_cfg.pose_source, "physical");
+    EXPECT_DOUBLE_EQ(physical_delay_cfg.safety.localization_delay_s, 0.075);
+
     auto bad_getter = [](const std::string& key, ControllerParameterValue& value) {
         if (key == "world_boundary_json") { value = std::string("null"); return true; }
         if (key == "pose_source") { value = std::string("auto"); return true; }
         return false;
     };
     EXPECT_THROW(readControllerConfig(ControllerParameters(bad_getter)), std::invalid_argument);
+
+    // (A1-1) Absurd position_jump_threshold (e.g. legacy 100.0 m) is rejected closed.
+    auto bad_jump_getter = [](const std::string& key, ControllerParameterValue& value) {
+        if (key == "world_boundary_json") { value = std::string("null"); return true; }
+        if (key == "position_jump_threshold") { value = 100.0; return true; }
+        return false;
+    };
+    EXPECT_THROW(readControllerConfig(ControllerParameters(bad_jump_getter)), std::invalid_argument);
+
+    // (A1-5) ground_altitude_m bounded to (0.0, 0.40]: 0.24 & 0.40 pass; 0.0, -0.1, 0.41 fail.
+    auto max_ground_getter = [](const std::string& key, ControllerParameterValue& value) {
+        if (key == "world_boundary_json") { value = std::string("null"); return true; }
+        if (key == "ground_altitude_m") { value = 0.40; return true; }
+        return false;
+    };
+    EXPECT_DOUBLE_EQ(readControllerConfig(ControllerParameters(max_ground_getter)).ground_altitude_m, 0.40);
+    for (double bad_alt : {0.0, -0.05, 0.41, 2.0}) {
+        auto bad_alt_getter = [bad_alt](const std::string& key, ControllerParameterValue& value) {
+            if (key == "world_boundary_json") { value = std::string("null"); return true; }
+            if (key == "ground_altitude_m") { value = bad_alt; return true; }
+            return false;
+        };
+        EXPECT_THROW(readControllerConfig(ControllerParameters(bad_alt_getter)), std::invalid_argument)
+            << "bad ground_altitude_m=" << bad_alt;
+    }
 }
 TEST(ControllerClock, PausedAndSlowTakeoffUsesUpdateTimeForRequestsAndTimeout) {
     SensorData data;
@@ -447,13 +539,13 @@ TEST(TakeoffAscending, AltitudeConfirmationIsTwoSidedAroundTarget) {
     tick(20);
     EXPECT_EQ(state(), state_type::TakeoffAscending);
 
-    // Inside the band but still moving does not confirm either.
+    // Inside the band but still moving (>= 0.10 m/s) does not confirm either.
     set_altitude(1.03, 0.2);
     tick(20);
     EXPECT_EQ(state(), state_type::TakeoffAscending);
 
-    // Settled near the target: Hover is entered and latches that altitude.
-    set_altitude(1.03, 0.01);
+    // Settled near the target with physical mocap vz noise (0.08 m/s < 0.10 m/s): Hover is entered.
+    set_altitude(1.03, 0.08);
     tick(10);
     EXPECT_EQ(state(), state_type::Hover);
     EXPECT_NEAR(controller.getSetpoint().z, 1.03, 1e-9);

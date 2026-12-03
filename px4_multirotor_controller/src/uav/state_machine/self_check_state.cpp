@@ -31,9 +31,10 @@ void SelfCheckState::onTick() {
         const bool local_pose_active =
             sensor_data.local_pos_stats.is_active && !sensor_data.local_pose_invalid;
         const auto& distance = controller_.getPositionDistance();
+        const bool yaw_blocking = controller_.getConfig().enable_yaw_control && distance.yaw_exceeded;
         const char* consistency =
             !distance.available ? "WAIT"
-                                : ((distance.exceeded || distance.yaw_exceeded) ? "OVER" : "OK");
+                                : ((distance.exceeded || yaw_blocking) ? "OVER" : "OK");
         const double yaw_deg = distance.yaw_error_rad * 180.0 / 3.14159265358979323846;
 
         if (trackingUsesFusedEstimate(controller_.getConfig().tracking_backend) &&

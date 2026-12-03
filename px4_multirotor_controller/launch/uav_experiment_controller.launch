@@ -4,6 +4,7 @@
     <arg name="config_file" />
     <arg name="world_boundary_json" />
     <arg name="vrpn_pose_topic" />
+    <arg name="pose_source" default="" />
     <include file="$(find px4_multirotor_controller)/launch/uav_nmpc_controller.launch" pass_all_args="true">
         <arg name="required" value="true" />
     </include>
