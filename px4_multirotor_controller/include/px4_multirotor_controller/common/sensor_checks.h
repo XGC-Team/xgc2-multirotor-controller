@@ -2,6 +2,7 @@
 
 #include <cmath>
 
+#include "px4_multirotor_controller/common/controller_clock.h"
 #include "px4_multirotor_controller/common/state_estimate_status.h"
 #include "px4_multirotor_controller/common/types.h"
 
@@ -9,6 +10,20 @@ namespace px4_multirotor_controller {
 namespace sensor_checks {
 
 constexpr double kAirborneAltitudeThreshold = 0.3;
+
+// Timers are armed in controller time. In physical ROS mode the elapsed interval
+// belongs to the steady receipt clock, even after a system-clock adjustment.
+inline double livenessDeadline(const SensorData& sensor, double domain_now_s,
+                               double domain_receipt_s, double monotonic_receipt_s,
+                               double interval_s, bool strict = false) {
+    const auto due = strict ? controllerStrictDueAt : controllerDueAt;
+    if (!(sensor.current_monotonic_s > 0.0 && monotonic_receipt_s > 0.0) ||
+        (domain_now_s == sensor.current_monotonic_s && domain_receipt_s == monotonic_receipt_s)) {
+        return due(domain_receipt_s, interval_s);
+    }
+    const double remaining = due(monotonic_receipt_s, interval_s) - sensor.current_monotonic_s;
+    return controllerDueAt(domain_now_s, std::max(0.0, remaining));
+}
 
 inline bool isControlStateActive(const SensorData& sensor) {
     return sensor.feedback_source == FeedbackSource::RIGID_ESTIMATE
@@ -32,14 +47,44 @@ inline bool isWorldPoseNew(const SensorData& sensor, TrackingBackend backend) {
 inline bool areBaseSensorsActive(const SensorData& sensor) {
     // Battery is Adapter/instrument/rosbag telemetry (W15 / T7). It is not readiness
     // and must not force Landing.
-    return isControlStateActive(sensor) && sensor.state_stats.is_active;
+    return isControlStateActive(sensor) && sensor.state_stats.is_active && sensor.fcu_connected;
 }
 
 inline bool arePassThroughSensorsActive(const SensorData& sensor) {
     return sensor.local_pos_stats.is_active && !sensor.local_pose_invalid &&
            std::isfinite(sensor.local_x) && std::isfinite(sensor.local_y) &&
            std::isfinite(sensor.local_z) && sensor.local_velocity_stats.is_active &&
-           sensor.imu_stats.is_active && sensor.state_stats.is_active;
+           sensor.imu_stats.is_active && sensor.state_stats.is_active && sensor.fcu_connected;
+}
+
+inline bool isPairedLocalPvFresh(const SensorData& sensor, double now_s, double timeout_s) {
+    if (!sensor.paired_local_pv.has_value() || !sensor.fcu_connected ||
+        sensor.fcu_disconnected_for_pv || sensor.paired_local_pv_awaiting_fresh_pose) {
+        return false;
+    }
+    const auto& pv = *sensor.paired_local_pv;
+    if (!pv.position.allFinite() || !pv.velocity.allFinite()) {
+        return false;
+    }
+    if (pv.pair_stamp_ns == 0U) {
+        return false;
+    }
+    if (pv.clock_generation != sensor.local_pv_generation) {
+        return false;
+    }
+    if (!std::isfinite(timeout_s) || timeout_s <= 0.0) {
+        return false;
+    }
+    if (std::isfinite(sensor.current_monotonic_s) && sensor.current_monotonic_s > 0.0 &&
+        std::isfinite(pv.pair_receipt_monotonic_s) && pv.pair_receipt_monotonic_s > 0.0) {
+        const double mono_age_s = sensor.current_monotonic_s - pv.pair_receipt_monotonic_s;
+        return mono_age_s >= -1.0e-6 && mono_age_s <= timeout_s;
+    }
+    if (!std::isfinite(now_s) || !std::isfinite(pv.rx_s) || pv.rx_s <= 0.0) {
+        return false;
+    }
+    const double age_s = now_s - pv.rx_s;
+    return age_s >= -1.0e-6 && age_s <= timeout_s;
 }
 
 inline bool isPoseStreamReady(const SensorData::TopicStats& stats, bool invalid,
@@ -65,7 +110,7 @@ inline bool areCanonicalPosesReady(const SensorData& sensor) {
                              sensor.vrpn_qw);
 }
 
-inline bool isStateEstimateUsableForControl(const SensorData& sensor) {
+inline bool isStateEstimateUsableForControl(const SensorData& sensor, bool allow_mocap_coasting = false) {
     constexpr uint32_t kBlockingFlags =
         state_estimate::FLAG_IMU_MISSING | state_estimate::FLAG_VRPN_MISSING |
         state_estimate::FLAG_IMU_STALE | state_estimate::FLAG_VRPN_STALE |
@@ -74,19 +119,24 @@ inline bool isStateEstimateUsableForControl(const SensorData& sensor) {
         state_estimate::FLAG_EXTRINSIC_UNVERIFIED | state_estimate::FLAG_INVALID_IMU |
         state_estimate::FLAG_INVALID_VRPN | state_estimate::FLAG_VRPN_FAULT |
         state_estimate::FLAG_FILTER_IMU_ONLY;
+    constexpr uint32_t kMocapFlags = state_estimate::FLAG_VRPN_MISSING | state_estimate::FLAG_VRPN_STALE |
+        state_estimate::FLAG_VRPN_RATE_LOW | state_estimate::FLAG_INVALID_VRPN |
+        state_estimate::FLAG_VRPN_FAULT | state_estimate::FLAG_FILTER_IMU_ONLY;
+    const uint32_t blocking = allow_mocap_coasting ? kBlockingFlags & ~kMocapFlags : kBlockingFlags;
     const bool state_ok = sensor.uav_state_estimator_state == state_estimate::STATE_RUNNING ||
                           sensor.uav_state_estimator_state == state_estimate::STATE_COASTING;
     return sensor.uav_state_estimate_stats.is_active && state_ok &&
-           (sensor.uav_state_estimator_flags & kBlockingFlags) == 0u;
+           (sensor.uav_state_estimator_flags & blocking) == 0u;
 }
 
-inline bool isControlStateUsableForControl(const SensorData& sensor) {
+inline bool isControlStateUsableForControl(const SensorData& sensor, bool allow_mocap_coasting = false) {
     if (sensor.feedback_source == FeedbackSource::RIGID_ESTIMATE)
-        return isStateEstimateUsableForControl(sensor);
+        return isStateEstimateUsableForControl(sensor, allow_mocap_coasting);
     const double norm2 = sensor.local_qx * sensor.local_qx + sensor.local_qy * sensor.local_qy +
                          sensor.local_qz * sensor.local_qz + sensor.local_qw * sensor.local_qw;
-    return isControlStateActive(sensor) && !sensor.local_pose_invalid &&
-           sensor.mavros_inertial_valid &&
+    const bool trusted_pose = !sensor.local_pose_invalid ||
+        (allow_mocap_coasting && sensor.last_valid_local_rx_s.has_value());
+    return isControlStateActive(sensor) && trusted_pose && sensor.mavros_inertial_valid &&
            std::isfinite(sensor.local_x) && std::isfinite(sensor.local_y) &&
            std::isfinite(sensor.local_z) && std::isfinite(sensor.local_vx) &&
            std::isfinite(sensor.local_vy) && std::isfinite(sensor.local_vz) &&

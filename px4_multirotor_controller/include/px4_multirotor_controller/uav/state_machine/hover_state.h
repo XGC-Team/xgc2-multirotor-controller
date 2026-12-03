@@ -30,7 +30,7 @@ class HoverState {
     void publishSetpointIfDue();
 
     DroneController& controller_;
-    ControllerTimer setpoint_publish_timer_;  // Setpoint 输出事件节流计时器
+    double last_setpoint_s_{0.0};
 
     static constexpr uint16_t HOVER_POSITION_VELOCITY_TYPE_MASK = 0b110111000000;
     static constexpr uint16_t IGNORE_YAW_BIT = 1u << 10;

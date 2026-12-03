@@ -623,6 +623,7 @@ TEST(SensorChecks, PassThroughReadyDoesNotNeedEstimator) {
     sensor.local_velocity_stats.is_active = true;
     sensor.imu_stats.is_active = true;
     sensor.state_stats.is_active = true;
+    sensor.fcu_connected = true;
     EXPECT_TRUE(sensor_checks::areSensorsReady(sensor, TrackingBackend::PX4_LOCAL));
     EXPECT_FALSE(sensor_checks::areSensorsReady(sensor, TrackingBackend::NMPC));
 }
@@ -634,6 +635,7 @@ TEST(SensorChecks, PassThroughReadyDoesNotNeedBattery) {
     sensor.local_velocity_stats.is_active = true;
     sensor.imu_stats.is_active = true;
     sensor.state_stats.is_active = true;
+    sensor.fcu_connected = true;
     sensor.battery_stats.is_active = false;
     EXPECT_TRUE(sensor_checks::areSensorsReady(sensor, TrackingBackend::PX4_LOCAL));
 }

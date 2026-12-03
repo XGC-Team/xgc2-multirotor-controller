@@ -18,7 +18,8 @@ class SensorStatistics {
 public:
     explicit SensorStatistics(SensorData& sensor);
     void start(const Time& now);
-    void observe(SensorStream stream, const Time& receipt);
+    void observe(SensorStream stream, const Time& receipt,
+                 const std::optional<Time>& liveness_receipt = {});
     void advance(const Time& now);
     std::optional<Time> nextWake() const;
     void resetNewFlags();

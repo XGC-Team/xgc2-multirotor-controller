@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -12,6 +13,7 @@
 
 #include "px4_multirotor_controller/common/types.h"
 #include "px4_multirotor_controller/common/controller_clock.h"
+#include "px4_multirotor_controller/control/yaw_reference_smoother.h"
 #include "px4_multirotor_controller/driver/command_input.h"
 #include "px4_multirotor_controller/uav/active_trajectory_cache.h"
 #include "px4_multirotor_controller/uav/flight_effect.h"
@@ -42,7 +44,58 @@ class DroneController {
         flight_effects_.push_back(std::move(effect));
     }
     const std::vector<FlightEffect>& flightEffects() const { return flight_effects_; }
+    void stripPreemptedLeafEffects(size_t start_index, bool safety_preempted) {
+        if (start_index >= flight_effects_.size()) {
+            return;
+        }
+        auto it = flight_effects_.begin() + static_cast<std::ptrdiff_t>(start_index);
+        flight_effects_.erase(
+            std::remove_if(it, flight_effects_.end(),
+                           [safety_preempted](const FlightEffect& effect) {
+                               if (const auto* arm = std::get_if<FlightArmRequest>(&effect)) {
+                                   return arm->arm;
+                               }
+                               if (std::holds_alternative<FlightModeRequest>(effect) ||
+                                   std::holds_alternative<FlightReferenceActivation>(effect)) {
+                                   return true;
+                               }
+                               if (safety_preempted &&
+                                   (std::holds_alternative<FlightSetpoint>(effect) ||
+                                    std::holds_alternative<FlightAttitude>(effect) ||
+                                    std::holds_alternative<FlightNmpcRequest>(effect))) {
+                                   return true;
+                               }
+                               return false;
+                           }),
+            flight_effects_.end());
+    }
 
+    void revokeGroundArm() { ground_arm_epoch_->generation.fetch_add(1); }
+    // Called on the input owner before replacing the previous FCU status. Preserve
+    // the OFFBOARD exit even when a reconnect or mode re-entry precedes the next turn.
+    void observeGroundFcuStatus(bool connected, bool armed, const std::string& mode) {
+        if (!connected || (sensor_data_.fcu_mode == "OFFBOARD" && mode != "OFFBOARD")) {
+            if (!armed || !connected) ++offboard_session_;
+            revokeGroundArm();
+        }
+    }
+    uint64_t offboardSession() const { return offboard_session_; }
+    uint64_t groundArmGeneration() const { return ground_arm_epoch_->generation.load(); }
+    void authorizeGroundArmEffects(size_t first, uint64_t generation,
+                                   GroundArmAuthorization::Clock::time_point expires) {
+        for (size_t i = first; i < flight_effects_.size(); ++i) {
+            auto* request = std::get_if<FlightArmRequest>(&flight_effects_[i]);
+            if (request && request->arm)
+                request->authorization = {ground_arm_epoch_, generation, expires};
+        }
+    }
+    void discardGroundArmEffects(size_t first) {
+        flight_effects_.erase(std::remove_if(flight_effects_.begin() + first, flight_effects_.end(),
+            [](const FlightEffect& effect) {
+                const auto* request = std::get_if<FlightArmRequest>(&effect);
+                return request && request->arm;
+            }), flight_effects_.end());
+    }
     FlightState flightState() const;
     std::string flightStateName() const;
 
@@ -103,14 +156,37 @@ class DroneController {
         return current_time_;
     }
 
+    // Physical elapsed intervals follow the receipt clock. Simulated intervals
+    // and externally visible timestamps continue to use the domain clock.
+    double intervalTime(double domain_time) const {
+        return sensor_data_.current_monotonic_s > 0.0 ? sensor_data_.current_monotonic_s : domain_time;
+    }
+    double intervalTime() const { return intervalTime(current_time_); }
+    double intervalDeadline(double start, double interval) const {
+        const double due = controllerDueAt(start, interval);
+        if (sensor_data_.current_monotonic_s <= 0.0) return due;
+        return controllerDueAt(current_time_, std::max(0.0, due - intervalTime()));
+    }
+
     // 配置访问接口
     ControllerConfig getConfig() const;
     void setConfig(const ControllerConfig& config);
 
+    // Owned world-frame yaw reference smoother lifecycle and update helpers.
+    const YawReferenceSmoother& yawSmoother() const { return yaw_smoother_; }
+    void resetYawSmoother() { yaw_smoother_.reset(); }
+    bool extractTrustedWorldYaw(double& yaw_rad) const;
+    void updateHoverYaw(Setpoint& setpoint, double now, bool fresh_entry);
+    void trackAndApplyYaw(Setpoint& setpoint, double target_yaw_rad, double now,
+                          bool fresh_retarget);
+    void brakeAndApplyYaw(Setpoint& setpoint, double now, bool begin_brake);
+
     void requestCustom1Tracking();
     void clearCustom1Request();
     bool custom1Requested() const;
-    bool custom1ReferenceReady() const;
+    void setHandoffHoverPosition(const Eigen::Vector3d& position);
+    std::optional<Eigen::Vector3d> consumeHandoffHoverPosition();
+    void clearHandoffHoverPosition();
 
     template <typename... Args>
     void logInfo(const char* format, Args... args) const {
@@ -143,7 +219,10 @@ class DroneController {
     void emitLogInfo(const char* message) const;
     void emitLogWarn(const char* message) const;
     void emitLogError(const char* message) const;
+    void syncYawEpoch(const ControllerConfig& config);
 
+    uint64_t offboard_session_{0};  // Owned by sensor delivery and the flight state machine.
+    std::shared_ptr<GroundArmEpoch> ground_arm_epoch_{std::make_shared<GroundArmEpoch>()};
     std::vector<FlightEffect> flight_effects_;
 
     // One owner for the typed flight value state and its ordered input turn.
@@ -165,6 +244,13 @@ class DroneController {
     NmpcResultBuffer nmpc_result_buffer_;
     double current_time_{0.0};  // 当前时间戳（秒）
     bool custom1_requested_{false};
+    std::optional<Eigen::Vector3d> handoff_hover_position_;
+    YawReferenceSmoother yaw_smoother_;
+    uint64_t yaw_epoch_local_clock_reset_{0};
+    uint64_t yaw_epoch_fcu_disconnect_{0};
+    FeedbackSource yaw_epoch_feedback_source_{FeedbackSource::MAVROS_LOCAL};
+    TrackingBackend yaw_epoch_backend_{TrackingBackend::PX4_LOCAL};
+    bool yaw_epoch_initialized_{false};
 };
 
 }  // namespace px4_multirotor_controller

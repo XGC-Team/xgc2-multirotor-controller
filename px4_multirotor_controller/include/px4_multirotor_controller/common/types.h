@@ -71,6 +71,7 @@ constexpr uint16_t kHoverPositionVelocityTypeMask = 0b110111000000;
 // Product controller PositionTarget (Custom1 / Hover / takeoff / land).
 // Planner stays planning_period (~10 Hz). T27 a-hold lift fills Custom1.
 // Not Adapter remote 10 Hz. Not nmpc/dfbc AttitudeTarget 100 Hz.
+constexpr double kSensorHeartbeatTimeoutS = 2.5;
 constexpr double kLocalSetpointPublishHz = 30.0;
 constexpr double kLocalSetpointPublishInterval = 1.0 / kLocalSetpointPublishHz;
 
@@ -117,8 +118,15 @@ struct ControllerConfig {
         bool hold_reference{false};
     } pd;
 
-    // ========== 偏航角控制开关 ==========
+    // ========== 偏航角控制开关与参考平滑器 ==========
     bool enable_yaw_control{false};  // 是否启用偏航角控制（false=忽略偏航角）
+    struct YawSmootherParams {
+        double max_rate_rad_s{0.6};        // V > 0 (rad/s)
+        double max_accel_rad_s2{1.0};      // A > 0 (rad/s^2)
+        double hover_target_yaw_rad{0.0};  // Hover local ENU target heading (rad)
+        bool publish_yaw_rate{false};      // false = angle-only (IGNORE_YAW_RATE set)
+        double max_step_dt_s{0.5};         // discontinuity guard preventing catch-up bursts
+    } yaw_smoother;
 
     // ========== DFBC 几何 attitude-rate 策略参数 ==========
     struct DfbcParams {
@@ -208,15 +216,20 @@ struct ControllerConfig {
         double pose_stale_timeout_s{2.0};
         WorldControlBounds mocap_gross_bounds{-100.0, 100.0, -50.0, 50.0, -5.0, 10.0};
         double localization_delay_s{0.0};
-        double max_aligned_position_error_m{0.50};
+        double max_aligned_position_error_m{0.70};
+        double max_aligned_yaw_error_rad{20.0 * 3.14159265358979323846 / 180.0};
+        int aligned_pose_error_persist_count{2};
         double max_pairing_gap_s{0.100};
+        double paired_local_pv_timeout_s{0.15};
+        double paired_pva_reference_grace_periods{3.0};
+        double max_paired_pva_dropout_s{0.50};
 
         // 速度限制（m/s）
         double max_velocity_xy{5.0};
         double max_velocity_z{2.0};
 
         // 控制饱和检测（m/s²）
-        double acc_saturation_xy{3.0};
+        double acc_saturation_xy{4.0};
         double acc_saturation_z{3.0};
 
         // 状态估计不可用需要持续多久才触发安全事件（秒）
@@ -377,6 +390,8 @@ struct SensorData {
     Eigen::Vector3d mavros_body_rate{Eigen::Vector3d::Zero()};
     Eigen::Vector3d mavros_world_acceleration{Eigen::Vector3d::Zero()};
     double mavros_imu_stamp{0.0};
+    bool requires_calibrated_imu{false};
+    std::optional<double> calibrated_imu_rx_s, calibrated_imu_monotonic_s;
     bool mavros_inertial_valid{false};
     // DFBC/NMPC feedback from rigid_state_estimator_msgs/RigidStateEstimate.
     // PX4_LOCAL and SMC do not track these fields.
@@ -431,6 +446,7 @@ struct SensorData {
         double time_since_last_msg{0.0};
         double jitter{0.0};
         Time last_message_time;
+        Time last_liveness_time;  // Steady receipt on a physical host, domain receipt in simulation.
         bool is_active{false};
         bool is_new{false};
     };
@@ -448,8 +464,26 @@ struct SensorData {
     struct LocalPv {
         Eigen::Vector3d position;
         Eigen::Vector3d velocity;
+        double rx_s{0.0};
+        uint64_t pair_stamp_ns{0};
+        uint64_t clock_generation{0};
+        double pair_receipt_monotonic_s{0.0};
     };
     std::optional<LocalPv> paired_local_pv;
+    uint64_t local_pv_generation{0};
+    uint64_t local_pose_epoch{0};
+    static constexpr size_t kAcceptedPoseStampCapacity = 32;
+    std::array<uint64_t, kAcceptedPoseStampCapacity> accepted_local_pose_stamps_ns{};
+    size_t accepted_local_pose_stamp_head{0};
+    size_t accepted_local_pose_stamp_count{0};
+    bool paired_local_pv_awaiting_fresh_pose{false};
+    bool fcu_disconnected_for_pv{false};
+    std::optional<uint64_t> last_paired_local_pv_stamp_ns;
+    std::optional<uint64_t> min_paired_local_pv_stamp_ns;
+    double current_monotonic_s{0.0};
+    std::optional<double> last_fcu_connected_rx_s;
+    std::optional<double> last_fcu_connected_rx_monotonic_s;
+    uint64_t fcu_disconnect_count{0};
 
     // Canonical pose used by the aligned pairing & mocap anomaly checks. Not SMC feedback.
     double vrpn_x{0.0}, vrpn_y{0.0}, vrpn_z{0.0};
@@ -460,17 +494,54 @@ struct SensorData {
     bool vrpn_pose_invalid{false};
     uint64_t local_pose_invalid_count{0};
     uint64_t vrpn_pose_invalid_count{0};
+    // Raw chronological samples and trusted spatial samples have different watermarks.
+    std::optional<uint64_t> vrpn_raw_stamp_ns;
+    std::optional<double> vrpn_raw_rx_s;
+    bool vrpn_pending_clock_reset{false};
+    struct MocapRejection {
+        enum class Kind { Invalid, PositionJump, AttitudeJump };
+        Kind kind{Kind::Invalid};
+        unsigned count{0};
+        double first_rx_s{0.0}, last_rx_s{0.0};
+        double measured{0.0}, limit{0.0};
+        double x{0.0}, y{0.0}, z{0.0};
+    } mocap_rejection;
+    uint64_t local_clock_reset_count{0};
+    uint64_t vrpn_clock_reset_count{0};
+    uint64_t local_stamp_anomaly_count{0};
+    uint64_t vrpn_stamp_anomaly_count{0};
     std::optional<double> last_valid_local_rx_s;
     std::optional<double> last_valid_vrpn_rx_s;
+    std::optional<double> last_valid_local_rx_monotonic_s;
+    std::optional<double> last_valid_vrpn_rx_monotonic_s;
     std::optional<uint64_t> last_valid_local_stamp_ns;
     std::optional<uint64_t> last_valid_vrpn_stamp_ns;
+    struct PoseEpochCandidate {
+        static constexpr size_t kMinFrames = 3;
+        static constexpr size_t kRecentStampCapacity = 128;
+        std::array<uint64_t, kRecentStampCapacity> recent_stamps{};
+        size_t recent_head{0};
+        size_t recent_count{0};
+        uint64_t epoch_first_ns{0}, retired_first_ns{0}, retired_last_ns{0};
+        double reset_started_s{-1.0}, reset_confirmed_s{-1.0};
+        std::array<uint64_t, kMinFrames> stamp_ns{};
+        std::array<double, kMinFrames> rx_s{};
+        size_t count{0};
+        bool forward_jump{false};
+    };
+    PoseEpochCandidate local_epoch_candidate;
+    PoseEpochCandidate vrpn_epoch_candidate;
+    PoseEpochCandidate imu_epoch_candidate;
+    std::optional<uint64_t> calibrated_imu_stamp_ns;
 
     struct PoseSample {
         uint64_t seq{0};
         uint64_t stamp_ns{0};
         double stamp_s{0.0};
         double rx_s{0.0};
+        double monotonic_rx_s{0.0};
         bool has_header_stamp{false};
+        bool clock_reset{false};
         double x{0.0}, y{0.0}, z{0.0};
         double qx{0.0}, qy{0.0}, qz{0.0}, qw{1.0};
     };
@@ -480,6 +551,7 @@ struct SensorData {
         size_t head{0};
         size_t count{0};
     };
+    std::optional<PoseSample> optical_reacquisition;
     uint64_t local_pose_seq{0};
     uint64_t vrpn_pose_seq{0};
     PoseRing local_pose_ring;
@@ -565,6 +637,12 @@ struct MpcTrajectoryState {
 
     // 时间戳
     Time planning_time;  // k*ε：MPC规划时刻
+    // Physical ROS only: header activation is still in ROS time. Once active,
+    // the stage runs on this fixed steady-clock epoch.
+    std::optional<double> steady_stage_start_s;
+    bool anchor_steady_on_activation{false};
+    double receipt_wall_minus_steady_s{0.0};
+    double scheduled_lead_s{0.0};
 
     // 姿态和控制字段
     double qx{0.0}, qy{0.0}, qz{0.0}, qw{1.0};  // 四元数

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 
 #include "px4_multirotor_controller/common/time.h"
 #include "px4_multirotor_controller/common/types.h"
@@ -23,7 +25,7 @@ inline bool positionTargetIgnored(uint16_t mask, uint16_t bit) {
 /// not a cross-plan continuity, freshness, or delay-compensation guarantee.
 /// Ignored derivatives do not contribute to active fields; ignored output
 /// axes stay ignored. Incoming type_mask is kept when nonzero.
-inline Setpoint liftWorldLocal(const MpcTrajectoryState& sample, const Time& now,
+inline Setpoint liftWorldLocalAtElapsed(const MpcTrajectoryState& sample, double tau,
                                uint16_t default_mask, bool enable_yaw) {
     Setpoint sp;
     if (!sample.is_valid) {
@@ -33,18 +35,11 @@ inline Setpoint liftWorldLocal(const MpcTrajectoryState& sample, const Time& now
     uint16_t mask = sample.type_mask != 0U ? sample.type_mask : default_mask;
     if (!enable_yaw) {
         mask |= kIgnoreYawBit | kIgnoreYawRateBit;
-    } else {
+    } else if (sample.type_mask == 0U) {
         mask &= static_cast<uint16_t>(~kIgnoreYawBit);
     }
 
-    double tau = 0.0;
-    if (!sample.planning_time.isZero() && !now.isZero()) {
-        tau = (now - sample.planning_time).toSec();
-    }
-    if (tau < 0.0) {
-        tau = 0.0;
-    }
-
+    tau = std::max(0.0, tau);
     const double vx = positionTargetIgnored(mask, kIgnoreVxBit) ? 0.0 : sample.velocity_k.x();
     const double vy = positionTargetIgnored(mask, kIgnoreVyBit) ? 0.0 : sample.velocity_k.y();
     const double vz = positionTargetIgnored(mask, kIgnoreVzBit) ? 0.0 : sample.velocity_k.z();
@@ -88,6 +83,13 @@ inline Setpoint liftWorldLocal(const MpcTrajectoryState& sample, const Time& now
     sp.type_mask = mask;
     sp.coordinate_frame = sample.coordinate_frame == 0U ? 1U : sample.coordinate_frame;
     return sp;
+}
+
+inline Setpoint liftWorldLocal(const MpcTrajectoryState& sample, const Time& now,
+                               uint16_t default_mask, bool enable_yaw) {
+    const double tau = sample.planning_time.isZero() || now.isZero() ? 0.0 :
+                       (now - sample.planning_time).toSec();
+    return liftWorldLocalAtElapsed(sample, tau, default_mask, enable_yaw);
 }
 
 inline bool passThroughReferenceReady(const MpcTrajectoryState& sample) {
@@ -169,13 +171,18 @@ inline bool smcWorldPvaAvailable(uint16_t type_mask, uint8_t coordinate_frame) {
     return smcCoordinateFrameIsWorld(coordinate_frame) && smcMaskSuppliesWorldPva(type_mask);
 }
 
-// Header effective time for streaming DFBC, SMC and PX4_LOCAL zero-order hold.
-// Legacy PX4_LOCAL keeps the arrival stamp.
+// Header effective time for streaming DFBC, SMC, paired PVA backends (PVA_SMC/PVA_PD),
+// and PX4_LOCAL zero-order hold. Legacy PX4_LOCAL keeps the arrival stamp.
 inline bool usesStageEffectiveTime(TrackingBackend backend, Px4LocalLiftMode lift_mode) {
     return backend == TrackingBackend::SMC || backend == TrackingBackend::DFBC ||
-           ((backend == TrackingBackend::PX4_LOCAL || usesPairedPvaTracking(backend)) &&
+           usesPairedPvaTracking(backend) ||
+           (backend == TrackingBackend::PX4_LOCAL &&
             lift_mode == Px4LocalLiftMode::ZeroOrderHold);
 }
+
+// The scheduled mission start uses a 3.5 s lead. A planner may renew a longer
+// schedule inside this window. A lone far-future packet cannot authorize motion.
+constexpr double kMaxPlannerStagingLeadS = 5.0;
 
 // One ingress for the ROS producer and the module (driver/trajectory_ingress.h).
 struct PositionTargetIngress {
@@ -188,6 +195,8 @@ struct PositionTargetIngress {
     uint8_t coordinate_frame{1};
     Time header_stamp{};
     Time receipt_time{};
+    std::optional<double> steady_receipt_s;
+    double delivery_delay_s{0.0};
 };
 
 inline MpcTrajectoryState ingestPositionTarget(const PositionTargetIngress& in,
@@ -204,19 +213,33 @@ inline MpcTrajectoryState ingestPositionTarget(const PositionTargetIngress& in,
     traj.qw = yaw_quat.w();
     traj.yaw_rate = in.yaw_rate;
     traj.type_mask = in.type_mask;
-    // PX4_LOCAL keeps its historical frame-0 alias; geometric tracking requires frame 1.
-    traj.coordinate_frame = backend == TrackingBackend::SMC || backend == TrackingBackend::DFBC ||
-                                    in.coordinate_frame != 0U
+    // PX4_LOCAL keeps its historical frame-0 alias; geometric and paired PVA tracking require frame 1.
+    const bool strict_world_frame = backend == TrackingBackend::SMC ||
+                                    backend == TrackingBackend::DFBC ||
+                                    usesPairedPvaTracking(backend);
+    traj.coordinate_frame = (strict_world_frame || in.coordinate_frame != 0U)
                                 ? in.coordinate_frame
                                 : 1U;
     traj.new_data_received = false;
+    if (usesStageEffectiveTime(backend, lift_mode)) {
+        const int64_t offset_ns = static_cast<int64_t>(in.header_stamp.toNSec()) -
+                                  static_cast<int64_t>(in.receipt_time.toNSec());
+        traj.scheduled_lead_s = static_cast<double>(offset_ns) * 1e-9;
+    }
+    if (in.steady_receipt_s && (usesPairedPvaTracking(backend) ||
+        (backend == TrackingBackend::PX4_LOCAL && lift_mode == Px4LocalLiftMode::Legacy))) {
+        traj.receipt_wall_minus_steady_s = in.receipt_time.toSec() - *in.steady_receipt_s;
+        traj.steady_stage_start_s = *in.steady_receipt_s + traj.scheduled_lead_s;
+        traj.anchor_steady_on_activation = traj.scheduled_lead_s > 0;
+    }
     if (usesStageEffectiveTime(backend, lift_mode)) {
         const bool finite = in.position.allFinite() && in.velocity.allFinite() &&
                             in.acceleration.allFinite() && std::isfinite(in.yaw) &&
                             std::isfinite(in.yaw_rate);
         traj.planning_time = in.header_stamp;
         traj.is_valid = finite && !in.header_stamp.isZero();
-        if (backend == TrackingBackend::SMC || backend == TrackingBackend::DFBC) {
+        if (backend == TrackingBackend::SMC || backend == TrackingBackend::DFBC ||
+            usesPairedPvaTracking(backend)) {
             traj.is_valid =
                 traj.is_valid && smcWorldPvaAvailable(in.type_mask, in.coordinate_frame);
         }
@@ -229,25 +252,40 @@ inline MpcTrajectoryState ingestPositionTarget(const PositionTargetIngress& in,
 
 // Legacy promotes on arrival. SMC and zero-order hold wait until the header.
 inline bool promoteTrajectorySample(MpcTrajectoryBuffer& buffer, const Time& now,
-                                    TrackingBackend backend, Px4LocalLiftMode lift_mode) {
+                                    TrackingBackend backend, Px4LocalLiftMode lift_mode,
+                                    std::optional<double> steady_now_s = std::nullopt) {
     if (!buffer.hasPending()) {
         return false;
     }
+    const auto& pending = buffer.pending();
+    bool use_header = true;
     if (usesStageEffectiveTime(backend, lift_mode)) {
-        const MpcTrajectoryState& pending = buffer.pending();
-        if (!pending.is_valid || pending.planning_time.isZero() || now < pending.planning_time) {
-            return false;
+        if (pending.planning_time.isZero()) return false;
+        if (steady_now_s && pending.steady_stage_start_s) {
+            // A future header owns activation while its original wall epoch is intact.
+            // The steady projection also bounds activation across a physical clock step.
+            use_header = pending.anchor_steady_on_activation &&
+                std::abs(now.toSec() - *steady_now_s - pending.receipt_wall_minus_steady_s) < 0.1;
+            if (!use_header && Time(*steady_now_s) < Time(*pending.steady_stage_start_s)) return false;
         }
+        if (use_header && now < pending.planning_time) return false;
     }
-    return buffer.promotePending(buffer.pending().planning_time);
+    if (!buffer.promotePending(pending.planning_time)) return false;
+    auto& active = buffer.active();
+    if (active.anchor_steady_on_activation && steady_now_s && use_header) {
+        active.steady_stage_start_s = *steady_now_s - (now - active.planning_time).toSec();
+    }
+    active.anchor_steady_on_activation = false;
+    return true;
 }
 
 // Receipt can precede the next controller tick at an activation boundary.
 // Promote the due segment before replacing the pending slot with a future one.
 inline void cacheTrajectorySample(MpcTrajectoryBuffer& buffer, const MpcTrajectoryState& sample,
-                                  const Time& receipt, const ControllerConfig& config) {
+                                  const Time& receipt, const ControllerConfig& config,
+                                  std::optional<double> steady_receipt_s = std::nullopt) {
     if (usesStageEffectiveTime(config.tracking_backend, config.px4_local_lift)) {
-        promoteTrajectorySample(buffer, receipt, config.tracking_backend, config.px4_local_lift);
+        promoteTrajectorySample(buffer, receipt, config.tracking_backend, config.px4_local_lift, steady_receipt_s);
     }
     buffer.cachePending(sample);
 }
@@ -276,7 +314,50 @@ inline bool stageWindowOpen(const MpcTrajectoryState& sample, const Time& now,
     return period_ns >= 0 && tau_ns >= 0 && tau_ns <= period_ns;
 }
 
-// Legacy PX4_LOCAL is liftWorldLocal from the receipt stamp, with no window.
+// Brake a previously accepted world-frame segment after its nominal end. Its position
+// is the integral of the velocity spline, with zero endpoint velocity and acceleration.
+inline Setpoint brakeWorldSegment(Setpoint lifted, double planning_period, double grace_horizon,
+                                  double elapsed_s) {
+    const double G = grace_horizon - planning_period;
+    if (G <= 0.0) return lifted;
+    const double u = std::clamp(elapsed_s, 0.0, G);
+    const double s = std::clamp(u / G, 0.0, 1.0);
+    const double r = 1.0 - s;
+    const double r2 = r * r;
+    const double s2 = s * s;
+    const double s3 = s2 * s;
+    const double s4 = s3 * s;
+    const double pos_v_coeff = G * (s - s3 + 0.5 * s4);
+    const double pos_a_coeff = G * G * (0.5 * s2 - (2.0 / 3.0) * s3 + 0.25 * s4);
+    const double vel_v_coeff = r2 * (1.0 + 2.0 * s);
+    const double vel_a_coeff = G * r2 * s;
+    const double acc_v_coeff = -(6.0 / G) * s * r;
+    const double acc_a_coeff = r * (1.0 - 3.0 * s);
+    const double v1x = lifted.vx, v1y = lifted.vy, v1z = lifted.vz;
+    const double a1x = lifted.ax, a1y = lifted.ay, a1z = lifted.az;
+    const auto brake_axis = [&](double& p, double& v, double& a, uint16_t p_bit, uint16_t v_bit,
+                                uint16_t a_bit, double v1, double a1) {
+        if (!positionTargetIgnored(lifted.type_mask, p_bit))
+            p += pos_v_coeff * v1 + pos_a_coeff * a1;
+        if (!positionTargetIgnored(lifted.type_mask, v_bit))
+            v = vel_v_coeff * v1 + vel_a_coeff * a1;
+        if (!positionTargetIgnored(lifted.type_mask, a_bit))
+            a = acc_v_coeff * v1 + acc_a_coeff * a1;
+    };
+    brake_axis(lifted.x, lifted.vx, lifted.ax, kIgnorePxBit, kIgnoreVxBit, kIgnoreAfxBit, v1x, a1x);
+    brake_axis(lifted.y, lifted.vy, lifted.ay, kIgnorePyBit, kIgnoreVyBit, kIgnoreAfyBit, v1y, a1y);
+    brake_axis(lifted.z, lifted.vz, lifted.az, kIgnorePzBit, kIgnoreVzBit, kIgnoreAfzBit, v1z, a1z);
+    if (!positionTargetIgnored(lifted.type_mask, kIgnoreYawRateBit))
+        lifted.yaw_rate *= vel_v_coeff;
+    return lifted;
+}
+
+inline bool legacyUsesWorldAcceleration(const MpcTrajectoryState& sample, uint16_t default_mask) {
+    const uint16_t mask = sample.type_mask != 0U ? sample.type_mask : default_mask;
+    return sample.coordinate_frame == 1U && (mask & kForceBit) == 0U;
+}
+
+// Legacy PX4_LOCAL is lifted only inside its receipt-based nominal segment.
 // SMC integrates inside the window and fails outside it. Zero-order hold uses
 // the same window and the same segment, and outputs the stage-1 sample.
 inline EffectiveSegmentLift liftForBackend(const MpcTrajectoryState& sample, const Time& now,
@@ -304,10 +385,14 @@ inline EffectiveSegmentLift liftForBackend(const MpcTrajectoryState& sample, con
         out.success = true;
         return out;
     }
-    if (!sample.is_valid) {
+    if (!stageWindowOpen(sample, now, planning_period)) {
         return out;
     }
-    out.setpoint = liftWorldLocal(sample, now, default_mask, enable_yaw);
+    // Body/force references carry valid wire commands, but cannot be integrated
+    // as inertial acceleration in the local world. Pass the original fields through.
+    const bool world_acceleration = legacyUsesWorldAcceleration(sample, default_mask);
+    out.setpoint = liftWorldLocal(sample, world_acceleration ? now : sample.planning_time,
+                                  default_mask, enable_yaw);
     out.success = true;
     return out;
 }

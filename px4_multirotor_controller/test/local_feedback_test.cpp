@@ -15,6 +15,7 @@ void localReady(SensorData& sensor) {
     sensor.local_pos_stats.is_active = sensor.local_velocity_stats.is_active = true;
     sensor.vrpn_pose_stats.is_active = true;
     sensor.imu_stats.is_active = sensor.state_stats.is_active = true;
+    sensor.fcu_connected = true;
     sensor.local_qw = 1.0;
     BodyInertialInput imu;
     imu.specific_force.z() = 9.8066;
@@ -203,6 +204,7 @@ TEST(LocalFeedback, ThreeAxisSmcGainsApplyPerAxisInPvaSmcAndSmcStrategy) {
     SensorData sensor;
     sensor.local_pos_stats.is_active = sensor.local_velocity_stats.is_active = true;
     sensor.imu_stats.is_active = sensor.state_stats.is_active = true;
+    sensor.fcu_connected = true;
     sensor.local_x = paired.position.x();
     sensor.local_y = paired.position.y();
     sensor.local_z = paired.position.z();

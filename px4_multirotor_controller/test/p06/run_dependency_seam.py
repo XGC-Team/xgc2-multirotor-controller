@@ -22,8 +22,12 @@ TYPES = r'''#pragma once
 #include "px4_multirotor_controller/common/time.h"
 #include <cmath>
 #include <cstdint>
+#include <optional>
 // Test-only dependency surface. This is not Eigen, the ROS clock or the product ABI.
 namespace Eigen {
+struct Quaterniond {
+ double x() const; double y() const; double z() const; double w() const;
+};
 class Vector3d {
  public:
   Vector3d(double x = 0, double y = 0, double z = 0) : d_{x,y,z} {}
@@ -41,6 +45,16 @@ constexpr uint16_t kIgnoreVxBit=1u<<3, kIgnoreVyBit=1u<<4, kIgnoreVzBit=1u<<5;
 constexpr uint16_t kIgnoreAfxBit=1u<<6, kIgnoreAfyBit=1u<<7, kIgnoreAfzBit=1u<<8;
 constexpr uint16_t kIgnoreYawBit=1u<<10, kIgnoreYawRateBit=1u<<11;
 constexpr uint16_t kDefaultPvaLocalTypeMask=kIgnoreYawBit|kIgnoreYawRateBit;
+constexpr uint16_t kForceBit=1u<<9;
+enum class TrackingBackend { PX4_LOCAL, SMC, DFBC, PVA_PD, PVA_SMC };
+enum class Px4LocalLiftMode { Legacy, ZeroOrderHold };
+inline bool usesPairedPvaTracking(TrackingBackend b) {
+ return b == TrackingBackend::PVA_PD || b == TrackingBackend::PVA_SMC;
+}
+struct ControllerConfig {
+ TrackingBackend tracking_backend{TrackingBackend::PX4_LOCAL};
+ Px4LocalLiftMode px4_local_lift{Px4LocalLiftMode::Legacy};
+};
 struct Setpoint {
  double x{0},y{0},z{0},vx{0},vy{0},vz{0},ax{0},ay{0},az{0};
  double qx{0},qy{0},qz{0},qw{1},yaw_rate{0};
@@ -49,12 +63,24 @@ struct Setpoint {
 struct MpcTrajectoryState {
  Eigen::Vector3d position_k,velocity_k,acceleration_k;
  Time planning_time;
+ std::optional<double> steady_stage_start_s;
+ bool anchor_steady_on_activation{false};
+ double receipt_wall_minus_steady_s{0}, scheduled_lead_s{0};
  double qx{0},qy{0},qz{0},qw{1},yaw_rate{0};
  uint16_t type_mask{0}; uint8_t coordinate_frame{1};
  bool is_valid{false},new_data_received{false};
  MpcTrajectoryState() : position_k(Eigen::Vector3d::Zero()),
  velocity_k(Eigen::Vector3d::Zero()),acceleration_k(Eigen::Vector3d::Zero()) {}
 };
+}
+'''
+
+# Only needed to compile ingress helpers included next to the lifter. The
+# seam probe never calls quaternion construction or validates attitude.
+MATH = r'''#pragma once
+#include "px4_multirotor_controller/common/types.h"
+namespace px4_multirotor_controller {
+Eigen::Quaterniond yawToQuaternion(double);
 }
 '''
 
@@ -86,7 +112,8 @@ def main():
         if not path.is_file(): parser.error(f"missing input: {path}")
     out.mkdir(parents=True, exist_ok=False)  # Preserve all previous runs.
     seam = out / "dependency-seam"
-    for name, text in [("px4_multirotor_controller/common/types.h", TYPES)]:
+    for name, text in [("px4_multirotor_controller/common/types.h", TYPES),
+                       ("px4_multirotor_controller/nmpc/nmpc_math_utils.h", MATH)]:
         path = seam/name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")

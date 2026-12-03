@@ -33,6 +33,13 @@ class Custom1State {
     // Not Adapter remote 10 Hz. Not nmpc/dfbc AttitudeTarget 100 Hz.
     static constexpr double kPx4LocalSetpointPublishInterval = kLocalSetpointPublishInterval;
     double command_time_{0.0};
+    Time admitted_pending_time_{};
+    double acquisition_start_s_{0.0};
+    bool use_steady_planner_clock_{false};
+    double plannerNow(double domain_now_s) const;
+    double plannerWake(double planner_due_s, double domain_now_s) const;
+    void syncPlannerClockDomain(double current_time);
+    MpcTrajectoryState activeStage() const;
     double hover_x_{0.0};
     double hover_y_{0.0};
     double hover_z_{0.0};
@@ -57,7 +64,16 @@ class Custom1State {
     // Acceleration tracking has failed. Later hover publishes reuse tracking_frozen_hover_.
     bool tracking_position_held_{false};
     Setpoint tracking_frozen_hover_{};
+    std::optional<Setpoint> braking_endpoint_;
+    std::optional<uint64_t> emitted_stage_revision_;
+    double reference_dropout_since_{-1.0};
+    double last_valid_ref_expiry_s_{-1.0};
+    bool paired_pv_seen_{false};
+    bool paired_feedback_used_{false};
+    bool yaw_target_latched_{false};
+    bool yaw_braking_for_dropout_{false};
 
+    double acquisitionDeadline(const ControllerConfig& config) const;
     void handleNmpcEventMode(double current_time);
     void handleSynchronousAttitudeRateMode(double current_time);
     void handleSmcMode(double current_time);
@@ -68,7 +84,9 @@ class Custom1State {
     void publishBackupSetpoint(double current_time);
     Setpoint measurementHoverSetpoint() const;
     void publishCurrentHoverSetpoint(double current_time);
-    void holdTrackingPosition(double current_time);
+    void holdTrackingPosition(double current_time, bool at_braking_endpoint = false);
+    void rememberBrakingEndpoint(const MpcTrajectoryState& stage, const ControllerConfig& config,
+                                 double grace_horizon);
     void postReferenceFinished(double current_time,
                                const char* reason);
     bool referenceWillFinishBeforeNextHorizon(double current_time) const;

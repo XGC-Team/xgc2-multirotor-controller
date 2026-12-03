@@ -25,30 +25,63 @@ SUPPORT = r'''
 #include <utility>
 #include <vector>
 #include "px4_multirotor_controller/common/world_boundary.h"
+#include "px4_multirotor_controller/common/controller_clock.h"
+#include "px4_multirotor_controller/common/time.h"
 namespace px4_multirotor_controller {
 enum class FlightSignal : uint32_t;
-enum class FlightState : uint32_t { SelfCheck = 1, Ready = 2, Landing = 9 };
+enum class FlightState : uint32_t { SelfCheck = 1, Ready = 2, TakeoffArmRequest = 5, Hover = 7, Custom1 = 8, Landing = 9 };
 enum class TrackingBackend { PX4_LOCAL, NMPC, DFBC };
 enum class FeedbackSource { RIGID_ESTIMATE, MAVROS_LOCAL };
 inline bool trackingUsesFusedEstimate(TrackingBackend backend) {
     return backend != TrackingBackend::PX4_LOCAL;
 }
+inline bool usesPairedPvaTracking(TrackingBackend) { return false; }
+constexpr double kSensorHeartbeatTimeoutS = 2.5;
 struct SensorData {
     FeedbackSource feedback_source{FeedbackSource::RIGID_ESTIMATE};
-    struct TopicStats { bool is_active{true}; bool is_new{false}; double time_since_last_msg{0}; };
+    struct TopicStats { bool is_active{true}; bool is_new{false}; double time_since_last_msg{0}; Time last_message_time, last_liveness_time; };
     TopicStats vrpn_pose_stats, local_pos_stats, local_velocity_stats, uav_state_estimate_stats, state_stats, imu_stats;
     double vrpn_x{0}, vrpn_y{0}, vrpn_z{0}, vrpn_qx{0}, vrpn_qy{0}, vrpn_qz{0}, vrpn_qw{1};
     double local_x{0}, local_y{0}, local_z{0}, local_qx{0}, local_qy{0}, local_qz{0}, local_qw{1};
     double local_vx{0}, local_vy{0}, local_vz{0}, x{0}, y{0}, z{0}, vx{0}, vy{0}, vz{0};
     bool usable{true};
+    bool fcu_connected{true};
+    bool requires_calibrated_imu{false}, mavros_inertial_valid{false};
+    std::optional<double> calibrated_imu_rx_s, calibrated_imu_monotonic_s;
+    struct { double x() const {return 0;} double y() const {return 0;} double z() const {return 0;} } mavros_world_acceleration;
+    std::optional<uint64_t> vrpn_raw_stamp_ns;
+    std::optional<double> vrpn_raw_rx_s;
+    bool vrpn_pending_clock_reset{false};
+    struct MocapRejection {
+        enum class Kind { Invalid, PositionJump, AttitudeJump };
+        Kind kind{Kind::Invalid};
+        unsigned count{0};
+        double first_rx_s{0}, last_rx_s{0}, measured{0}, limit{0}, x{0}, y{0}, z{0};
+    } mocap_rejection;
+    double current_monotonic_s{0.0};
+    std::optional<double> last_fcu_connected_rx_s, last_fcu_connected_rx_monotonic_s;
+    uint64_t fcu_disconnect_count{0};
+    struct LocalPv {
+        std::array<double, 3> position{0, 0, 0};
+        std::array<double, 3> velocity{0, 0, 0};
+        double rx_s{0.0};
+        uint64_t pair_stamp_ns{0};
+        uint64_t clock_generation{0};
+        double pair_receipt_monotonic_s{0.0};
+    };
+    std::optional<LocalPv> paired_local_pv;
+    uint64_t local_pv_generation{0};
     bool local_pose_invalid{false}, vrpn_pose_invalid{false};
     uint64_t local_pose_invalid_count{0}, vrpn_pose_invalid_count{0};
+    uint64_t local_stamp_anomaly_count{0}, vrpn_stamp_anomaly_count{0};
     std::optional<double> last_valid_local_rx_s, last_valid_vrpn_rx_s;
+    std::optional<double> last_valid_local_rx_monotonic_s, last_valid_vrpn_rx_monotonic_s;
     std::optional<uint64_t> last_valid_local_stamp_ns, last_valid_vrpn_stamp_ns;
     struct PoseSample {
         uint64_t seq{0}, stamp_ns{0};
-        double stamp_s{0}, rx_s{0};
+        double stamp_s{0}, rx_s{0}, monotonic_rx_s{0};
         bool has_header_stamp{false};
+        bool clock_reset{false};
         double x{0}, y{0}, z{0}, qx{0}, qy{0}, qz{0}, qw{1};
     };
     struct PoseRing {
@@ -60,20 +93,25 @@ struct SensorData {
     PoseRing local_pose_ring, vrpn_pose_ring;
 };
 struct ControllerConfig {
+    std::string pose_source{"simulation"};
     TrackingBackend tracking_backend{TrackingBackend::PX4_LOCAL};
     struct Safety {
         std::optional<WorldBoundary> world_boundary;
         bool require_control_velocity_bounds{false};
-        double pose_stale_timeout_s{2.0};
+        double pose_stale_timeout_s{2.0}, timeout_imu{0.5}, max_dt_imu{0.1};
         WorldControlBounds mocap_gross_bounds{-100.0, 100.0, -50.0, 50.0, -5.0, 10.0};
         double localization_delay_s{0.0};
-        double max_aligned_position_error_m{0.50};
-        double max_pairing_gap_s{0.100};
+        double max_aligned_position_error_m{0.70};
+        double max_aligned_yaw_error_rad{20.0 * 3.14159265358979323846 / 180.0};
+        int aligned_pose_error_persist_count{2};
+        double max_pairing_gap_s{0.100}, max_dt_local_pos{0.2};
+        double paired_local_pv_timeout_s{0.15};
         double max_velocity_xy{5}, max_velocity_z{2};
         double acc_saturation_xy{3}, acc_saturation_z{3}, state_estimate_unusable_trip_delay{.15};
     } safety;
 };
-struct Setpoint { double ax{0}, ay{0}, az{0}; };
+constexpr uint16_t kIgnoreAfxBit{64}, kIgnoreAfyBit{128}, kIgnoreAfzBit{256}, kForceBit{512};
+struct Setpoint { double ax{0}, ay{0}, az{0}; uint16_t type_mask{0}; };
 struct DroneController {
     SensorData sensor;
     ControllerConfig config;
@@ -102,6 +140,11 @@ constexpr uint32_t SAFE_LOCAL_POSE_INVALID = 52, SAFE_MOCAP_GROSS_BOUNDS_VIOLATI
 constexpr uint32_t SAFE_ALIGNED_POSE_ERROR_EXCEEDED = 54, SAFE_LOCAL_GROSS_BOUNDS_VIOLATION = 55;
 }
 namespace sensor_checks {
+inline double livenessDeadline(const SensorData&, double, double receipt, double,
+                               double interval, bool strict = false) {
+    return strict ? controllerStrictDueAt(receipt, interval) : controllerDueAt(receipt, interval);
+}
+inline bool isPairedLocalPvFresh(const SensorData&, double, double) { return false; }
 inline bool isControlStateActive(const SensorData& s) { return s.uav_state_estimate_stats.is_active; }
 inline bool isControlStateUsableForControl(const SensorData& s) { return s.usable; }
 inline bool isWorldPoseNew(const SensorData& s, TrackingBackend b) {

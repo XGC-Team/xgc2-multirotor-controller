@@ -240,7 +240,7 @@ class NodePath {
                 track.stats->is_new = true;
             }
         };
-        if (r.kind != kLocalPose && r.kind != kVrpnPose) {
+        if (r.kind != kLocalPose && r.kind != kVrpnPose && r.kind != kFcuState) {
             record_track(r.kind);
         }
         switch (r.kind) {
@@ -278,11 +278,11 @@ class NodePath {
             }
             case kLocalPose: {
                 const auto m = decode<geometry_msgs::PoseStamped>(r.data);
-                if (pmc::ingestLocalPoseSample(
+                if (pmc::isPoseIngressAccepted(pmc::ingestLocalPoseSample(
                         sensor_, m.header.stamp.sec, m.header.stamp.nsec, now,
                         m.pose.position.x, m.pose.position.y, m.pose.position.z,
                         m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z,
-                        m.pose.orientation.w) == pmc::PoseIngressResult::AcceptedFresh) {
+                        m.pose.orientation.w))) {
                     record_track(r.kind);
                 }
                 break;
@@ -299,7 +299,9 @@ class NodePath {
                 break;
             case kFcuState: {
                 const auto m = decode<mavros_msgs::State>(r.data);
-                sensor_.fcu_connected = m.connected;
+                record_track(r.kind);
+                controller_.observeGroundFcuStatus(m.connected, m.armed, m.mode);
+                pmc::ingestFcuConnection(sensor_, m.connected, now, now);
                 sensor_.fcu_armed = m.armed;
                 sensor_.fcu_guided = m.guided;
                 sensor_.fcu_manual_input = m.manual_input;
@@ -314,11 +316,11 @@ class NodePath {
             }
             case kVrpnPose: {
                 const auto m = decode<geometry_msgs::PoseStamped>(r.data);
-                if (pmc::ingestVrpnPoseSample(
+                if (pmc::isPoseIngressAccepted(pmc::ingestVrpnPoseSample(
                         sensor_, m.header.stamp.sec, m.header.stamp.nsec, now,
                         m.pose.position.x, m.pose.position.y, m.pose.position.z,
                         m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z,
-                        m.pose.orientation.w) == pmc::PoseIngressResult::AcceptedFresh) {
+                        m.pose.orientation.w))) {
                     record_track(r.kind);
                 }
                 break;
@@ -456,7 +458,7 @@ class NodePath {
                 if (track.times.size() >= 2) {
                     const double elapsed = next_stats_ - track.times.back();
                     if (kind == kLocalPose || kind == kVrpnPose) {
-                        track.stats->is_active = elapsed < pose_timeout;
+                        track.stats->is_active = elapsed <= pose_timeout;
                     } else {
                         track.stats->is_active = elapsed <= 2.5;
                     }

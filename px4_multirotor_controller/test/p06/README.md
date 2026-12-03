@@ -44,7 +44,8 @@ python3 px4_multirotor_controller/test/p06/run_dependency_seam.py \
 The output directory must not already exist or be inside the source package.
 The script logs commands, compiler, environment, hashes, exit codes and raw
 stdout/stderr. It compiles the actual two product headers, but substitutes the
-small ROS time, Eigen vector and data-type surface. This is **not** a native ROS
+Eigen vector and controller data types. It uses the real ROS-free controller clock.
+Quaternion-only symbols used by other inline helpers are declared without definitions. This is **not** a native ROS
 build, ABI test, clock/reset test, simulator run, or aircraft validation. The
 native CMake target never uses these doubles. GCC's undefined-behavior sanitizer
 is enabled in the seam run; no address-sanitizer or thread-sanitizer claim is made.

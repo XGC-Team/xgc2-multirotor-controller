@@ -14,6 +14,8 @@ class MpcTrajectoryBuffer {
         return active_;
     }
 
+    uint64_t activeRevision() const { return active_revision_; }
+
     bool hasPending() const {
         return pending_.is_valid;
     }
@@ -33,6 +35,7 @@ class MpcTrajectoryBuffer {
         }
 
         active_ = pending_;
+        ++active_revision_;
         active_.planning_time = activation_time;
         active_.new_data_received = false;
         pending_ = MpcTrajectoryState{};
@@ -40,6 +43,7 @@ class MpcTrajectoryBuffer {
     }
 
    private:
+    uint64_t active_revision_{0};
     MpcTrajectoryState active_;
     MpcTrajectoryState pending_;
 };

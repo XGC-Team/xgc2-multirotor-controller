@@ -1,3 +1,5 @@
+#include "ground_input_fixture.h"
+
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -35,6 +37,7 @@ class DfbcStreamReferenceTest : public ::testing::Test {
 
     void tick(double dt = .02) {
         now_ = Time(now_ + dt).toSec();
+        test::receiveGroundBackendInputs(sensor_, now_);
         sensor_.hover_thrust_estimate_stamp = now_;
         controller_->update(now_);
     }

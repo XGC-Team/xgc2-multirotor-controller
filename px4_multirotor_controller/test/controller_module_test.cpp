@@ -76,6 +76,23 @@ class ControllerModuleTest : public ::testing::Test {
         return vehicle_->runUntil([&] { return vehicle_->state() == state; }, limit);
     }
 
+    void publishLocalPair(double x = 0.0) {
+        xgc2_px4_local_pv_v1 pair{};
+        const auto stamp = vehicle_->now();
+        pair.stamp_sec = static_cast<uint32_t>(stamp / 1000000000LL);
+        pair.stamp_nsec = static_cast<uint32_t>(stamp % 1000000000LL);
+        pair.position[0] = x;
+        pair.position[2] = 1.5;
+        ASSERT_TRUE(host_->push("local_pv", pair, stamp));
+    }
+
+    void publishReference(xgc2_px4_position_target_v1 reference) {
+        const auto stamp = vehicle_->now();
+        reference.stamp_sec = static_cast<uint32_t>(stamp / 1000000000LL);
+        reference.stamp_nsec = static_cast<uint32_t>(stamp % 1000000000LL);
+        ASSERT_TRUE(host_->push("alg_setpoint", reference, stamp));
+    }
+
     std::unique_ptr<ModuleLibrary> library_;
     std::unique_ptr<TestHost> host_;
     std::unique_ptr<Vehicle> vehicle_;
@@ -182,6 +199,18 @@ TEST(ControllerModuleConfig, KeysAreReadLikeTheRosParameters) {
     EXPECT_FALSE(c.safety.world_boundary.has_value());
 }
 
+TEST(ControllerModuleConfig, NativeV1PhysicalRequiresNumericalImuAndSimulationRemainsAvailable) {
+    const auto read = [](const std::string& source) {
+        const std::string text = config("\"pose_source\": \"" + source +
+            "\", \"feedback_source\": \"rigid_estimate\", \"hover_thrust\": {\"source\": \"external\"}");
+        const xgc2_config raw{text.c_str(), text.size()};
+        JsonConfig json(&raw);
+        return conv::readConfig(json, [](bool, const std::string&) {});
+    };
+    EXPECT_THROW(read("physical"), std::invalid_argument);
+    EXPECT_EQ(read("simulation").pose_source, "simulation");
+}
+
 TEST(ControllerModuleConfig, OptionalPerAxisSmcVectorsAreAcceptedAndValidated) {
     const std::string text = config(
         "\"tracking_backend\": \"smc\", "
@@ -236,6 +265,9 @@ TEST_F(ControllerModuleTest, RefusesAnInvalidConfiguration) {
     const Bad bad[] = {
         {"{}", "world_boundary_json must explicitly contain"},  // the geofence is never defaulted
         {"[]", "not a JSON object"},
+        {config("\"pose_source\": \"physical\", \"feedback_source\": \"rigid_estimate\", "
+                "\"hover_thrust\": {\"source\": \"external\"}"),
+         "physical pose_source requires a numerical IMU input"},
         {config("\"feedback_source\": \"mavros_local\""),
          "module imu.v1 cannot supply mavros_local feedback"},
         {config("\"hover_thrust\": {\"source\": \"internal\"}"),
@@ -307,11 +339,11 @@ TEST_F(ControllerModuleTest, NativeImuEventTriggersExistingSaturationWithoutEmpt
 TEST_F(ControllerModuleTest, BecomesReadyWithTheSensorsAndLeavesReadyWithoutThem) {
     open(config());
     ASSERT_TRUE(reach("Ready", 3.0));
-    // The receive statistics use the time the samples were received: when they stop, the sensors
-    // time out (the node's 2.5 s) and the controller leaves Ready.
+    // Ground admission stays valid across brief CPU/transport jitter up to
+    // pose_stale_timeout_s (2.0 s), then expires cleanly back to SelfCheck.
     vehicle_->setSensorsOff(true);
-    EXPECT_FALSE(vehicle_->runUntil([&] { return vehicle_->state() != "Ready"; }, 1.5));
-    EXPECT_TRUE(vehicle_->runUntil([&] { return vehicle_->state() != "Ready"; }, 3.0));
+    EXPECT_FALSE(vehicle_->runUntil([&] { return vehicle_->state() != "Ready"; }, 0.25));
+    EXPECT_TRUE(vehicle_->runUntil([&] { return vehicle_->state() != "Ready"; }, 2.0));
     EXPECT_FALSE(vehicle_->failed);
 }
 
@@ -389,26 +421,25 @@ TEST_F(ControllerModuleTest, PvaSmcUsesOnlyAnExplicitCompleteLocalPair) {
     std::strcpy(command.text, "takeoff");
     ASSERT_TRUE(host_->push("command", command, vehicle_->now()));
     ASSERT_TRUE(reach("Hover", 20.0)) << vehicle_->state();
-    std::strcpy(command.text, "custom1");
-    ASSERT_TRUE(host_->push("command", command, vehicle_->now()));
-    ASSERT_TRUE(reach("Custom1", 3.0)) << vehicle_->state();
-
     xgc2_px4_position_target_v1 reference{};
     reference.coordinate_frame = 1;
     reference.type_mask = pmc::kDefaultPvaLocalTypeMask;
     reference.position[2] = 1.5;
     reference.acceleration[0] = 0.3;
-    ASSERT_TRUE(host_->push("alg_setpoint", reference, vehicle_->now()));
-    const auto before = vehicle_->setpoints;
-    // The fixture continues to deliver both old ports at 50 Hz. They must not
-    // synthesize a source pair or cause feedback output.
+    publishReference(reference);
+    std::strcpy(command.text, "custom1");
+    ASSERT_TRUE(host_->push("command", command, vehicle_->now()));
+    // Independent 50 Hz pose and velocity ports never authorize paired tracking:
+    // Custom1 enters immediately but holds frozen hover until an explicit local pair arrives.
     vehicle_->run(0.15);
-    EXPECT_EQ(vehicle_->setpoints, before);
+    EXPECT_EQ(vehicle_->state(), "Custom1");
+    EXPECT_EQ(vehicle_->last_setpoint.type_mask, pmc::kHoverPositionVelocityTypeMask);
+    EXPECT_DOUBLE_EQ(vehicle_->last_setpoint.acceleration[0], 0.0);
 
-    xgc2_px4_local_pv_v1 pair{};
-    pair.position[0] = 0.25;
-    pair.position[2] = 1.5;
-    ASSERT_TRUE(host_->push("local_pv", pair, vehicle_->now()));
+    publishReference(reference);
+    publishLocalPair(0.25);
+    ASSERT_TRUE(reach("Custom1", 0.05)) << vehicle_->state();
+    const auto before = vehicle_->setpoints;
     vehicle_->run(0.03);
     ASSERT_GT(vehicle_->setpoints, before);
     EXPECT_EQ(vehicle_->last_setpoint.type_mask, pmc::kDefaultPvaLocalTypeMask);
@@ -419,16 +450,27 @@ TEST_F(ControllerModuleTest, PvaSmcUsesOnlyAnExplicitCompleteLocalPair) {
     const auto prior = vehicle_->setpoints;
     ASSERT_TRUE(vehicle_->runUntil([&] { return vehicle_->setpoints > prior; }, 0.03));
     const auto immediately_before_switch = vehicle_->setpoints;
-    reference.position[0] = 1.0;
-    ASSERT_TRUE(host_->push("alg_setpoint", reference, vehicle_->now()));
+    reference.position[0] = 0.5;
+    publishLocalPair(0.25);
+    publishReference(reference);
     vehicle_->run(0.001);
     EXPECT_EQ(vehicle_->setpoints, immediately_before_switch + 1);
-    EXPECT_NEAR(vehicle_->last_setpoint.position[0], 1.00000015, 1e-12);
+    EXPECT_NEAR(vehicle_->last_setpoint.position[0], 0.50000015, 1e-12);
 
     const auto before_periods = vehicle_->setpoints;
-    vehicle_->run(0.1);
+    vehicle_->run(0.095);
     EXPECT_GE(vehicle_->setpoints - before_periods, 9U);
-    EXPECT_LE(vehicle_->setpoints - before_periods, 11U);
+    EXPECT_LE(vehicle_->setpoints - before_periods, 10U);
+    // Within 3x planning_period (0.30 s) jitter grace: stays smoothly in PVA tracking without abrupt chop!
+    vehicle_->run(0.02);
+    EXPECT_EQ(vehicle_->last_setpoint.type_mask, pmc::kDefaultPvaLocalTypeMask);
+    // Past 3x planning_period grace (0.30 s) with no new reference: freezes cleanly to zeroed hover!
+    for (int i = 0; i < 4; ++i) {
+        publishLocalPair(0.25);
+        vehicle_->run(0.055);
+    }
+    EXPECT_EQ(vehicle_->last_setpoint.type_mask, pmc::kHoverPositionVelocityTypeMask);
+    EXPECT_DOUBLE_EQ(vehicle_->last_setpoint.acceleration[0], 0.0);
     EXPECT_FALSE(vehicle_->failed);
 }
 
@@ -441,28 +483,25 @@ TEST_F(ControllerModuleTest, PvaSmcLiftsAtControlTimeEvenWithPx4LocalZohConfigur
     std::strcpy(command.text, "takeoff");
     ASSERT_TRUE(host_->push("command", command, vehicle_->now()));
     ASSERT_TRUE(reach("Hover", 20.0)) << vehicle_->state();
-    std::strcpy(command.text, "custom1");
-    ASSERT_TRUE(host_->push("command", command, vehicle_->now()));
-    ASSERT_TRUE(reach("Custom1", 3.0)) << vehicle_->state();
-
-    xgc2_px4_local_pv_v1 pair{};
-    pair.position[2] = 1.5;
-    ASSERT_TRUE(host_->push("local_pv", pair, vehicle_->now()));
-    vehicle_->run(0.001);
     xgc2_px4_position_target_v1 reference{};
     reference.coordinate_frame = 1;
     reference.type_mask = pmc::kDefaultPvaLocalTypeMask;
-    reference.position[0] = 1.0;
     reference.position[2] = 1.5;
+    publishReference(reference);
+    publishLocalPair();
+    std::strcpy(command.text, "custom1");
+    ASSERT_TRUE(host_->push("command", command, vehicle_->now()));
+    ASSERT_TRUE(reach("Custom1", 0.05)) << vehicle_->state();
+    vehicle_->run(0.001);
+
+    reference.position[0] = 0.4;
     reference.velocity[0] = 0.4;
     reference.acceleration[0] = 0.3;
-    reference.stamp_sec = static_cast<uint32_t>(vehicle_->now() / 1000000000LL);
-    reference.stamp_nsec = static_cast<uint32_t>(vehicle_->now() % 1000000000LL);
-    ASSERT_TRUE(host_->push("alg_setpoint", reference, vehicle_->now()));
+    publishReference(reference);
     const auto before = vehicle_->setpoints;
     vehicle_->run(0.001);
     ASSERT_EQ(vehicle_->setpoints, before + 1);
-    EXPECT_NEAR(vehicle_->last_setpoint.position[0], 1.00040015, 1e-12);
+    EXPECT_NEAR(vehicle_->last_setpoint.position[0], 0.40040015, 1e-12);
     EXPECT_NEAR(vehicle_->last_setpoint.velocity[0], 0.4003, 1e-12);
     EXPECT_NEAR(vehicle_->last_setpoint.acceleration[0], 0.7, 1e-12);
     EXPECT_EQ(vehicle_->last_setpoint.type_mask, pmc::kDefaultPvaLocalTypeMask);
@@ -646,7 +685,7 @@ TEST_F(ControllerChainTest, NmpcResultWakesTheHostAndIsConsumedWithoutWaitingFor
     EXPECT_EQ(host_->wakeCount(), wakes);
 }
 
-TEST_F(ControllerModuleTest, InvalidSe3PoseInActiveFlightEntersLandingImmediately) {
+TEST_F(ControllerModuleTest, SingleInvalidVrpnPoseInHoverIsQuarantinedAndValidStreamRecovers) {
     open(config(std::string(kFlightConfig) + ", \"tracking_backend\": \"nmpc\""));
     ASSERT_TRUE(reach("Ready", 3.0));
     xgc2_px4_command_v1 command{};
@@ -654,8 +693,7 @@ TEST_F(ControllerModuleTest, InvalidSe3PoseInActiveFlightEntersLandingImmediatel
     ASSERT_TRUE(host_->push("command", command, vehicle_->now()));
     ASSERT_TRUE(reach("Hover", 20.0)) << vehicle_->state();
 
-    const int64_t t_invalid = vehicle_->now() + 10000000LL;
-    host_->setNow(t_invalid);
+    const int64_t t_invalid = vehicle_->now();
     xgc2_px4_pose_v1 bad_pose{};
     const double qnan = std::numeric_limits<double>::quiet_NaN();
     bad_pose.stamp_sec = static_cast<uint32_t>(t_invalid / 1000000000LL);
@@ -664,7 +702,69 @@ TEST_F(ControllerModuleTest, InvalidSe3PoseInActiveFlightEntersLandingImmediatel
     for (double& q : bad_pose.orientation_xyzw) q = qnan;
     ASSERT_TRUE(host_->push("vrpn_pose", bad_pose, t_invalid));
     ASSERT_EQ(host_->step(XGC2_STEP_INPUT), XGC2_OK);
-    EXPECT_EQ(vehicle_->state(), "Landing");
+    EXPECT_EQ(vehicle_->state(), "Hover");
+    vehicle_->run(0.45);  // Healthy frames arrive before the degradation deadline.
+    EXPECT_EQ(vehicle_->state(), "Hover");
+    EXPECT_FALSE(vehicle_->failed);
+}
+
+TEST_F(ControllerModuleTest, YawSmootherWorksThroughNativeModuleConfigAndTransitions) {
+    // Reject invalid yaw_smoother config in native module JSON.
+    {
+        TestHost bad_host(library_->desc(), xgc2::sdk::test::Threading::kHomeWorker);
+        const std::string bad_json =
+            config(std::string(kFlightConfig) +
+                   ", \"yaw_smoother\": {\"max_rate_rad_s\": -0.5}");
+        EXPECT_EQ(bad_host.create(bad_json), XGC2_ERR_INVALID);
+        EXPECT_EQ(bad_host.instance(), nullptr);
+    }
+
+    open(config(std::string(kFlightConfig) +
+                ", \"tracking_backend\": \"pva_smc\", \"enable_yaw_control\": true, "
+                "\"yaw_smoother\": {\"max_rate_rad_s\": 0.6, \"max_accel_rad_s2\": 1.0, "
+                "\"hover_target_yaw_rad\": 0.5, \"publish_yaw_rate\": false}"));
+    ASSERT_TRUE(reach("Ready", 3.0));
+    xgc2_px4_command_v1 command{};
+    std::strcpy(command.text, "takeoff");
+    ASSERT_TRUE(host_->push("command", command, vehicle_->now()));
+    ASSERT_TRUE(reach("TakeoffInit", 2.0)) << vehicle_->state();
+    // Takeoff strictly masks both yaw fields.
+    EXPECT_EQ(vehicle_->last_setpoint.coordinate_frame, 1U);
+    EXPECT_NE(vehicle_->last_setpoint.type_mask & pmc::kIgnoreYawBit, 0U);
+    EXPECT_NE(vehicle_->last_setpoint.type_mask & pmc::kIgnoreYawRateBit, 0U);
+
+    ASSERT_TRUE(reach("Hover", 20.0)) << vehicle_->state();
+    // Hover aligns smoothly toward hover_target_yaw_rad = 0.5 rad (angle-only).
+    EXPECT_EQ(vehicle_->last_setpoint.coordinate_frame, 1U);
+    EXPECT_EQ(vehicle_->last_setpoint.type_mask & pmc::kIgnoreYawBit, 0U);
+    EXPECT_NE(vehicle_->last_setpoint.type_mask & pmc::kIgnoreYawRateBit, 0U);
+    const double yaw_at_hover_enter = vehicle_->last_setpoint.yaw;
+    vehicle_->run(0.5);
+    EXPECT_GT(vehicle_->last_setpoint.yaw, yaw_at_hover_enter + 0.05);
+    EXPECT_LE(vehicle_->last_setpoint.yaw, 0.5 + 1e-6);
+
+    // Mid-turn Custom1 entry succeeds without a yaw-completion gate and preserves frame 1.
+    xgc2_px4_position_target_v1 reference{};
+    reference.position[2] = 1.5;
+    reference.coordinate_frame = 1;
+    reference.type_mask = pmc::kIgnoreYawRateBit;
+    publishReference(reference);
+    publishLocalPair();
+    std::strcpy(command.text, "custom1");
+    ASSERT_TRUE(host_->push("command", command, vehicle_->now()));
+    ASSERT_TRUE(reach("Custom1", 3.0)) << vehicle_->state();
+    EXPECT_EQ(vehicle_->last_setpoint.coordinate_frame, 1U);
+    EXPECT_EQ(vehicle_->last_setpoint.type_mask & pmc::kIgnoreYawBit, 0U);
+
+    // Landing strictly restores both yaw ignore bits.
+    std::strcpy(command.text, "land");
+    ASSERT_TRUE(host_->push("command", command, vehicle_->now()));
+    ASSERT_TRUE(reach("Landing", 3.0)) << vehicle_->state();
+    EXPECT_EQ(vehicle_->last_setpoint.coordinate_frame, 1U);
+    EXPECT_NE(vehicle_->last_setpoint.type_mask & pmc::kIgnoreYawBit, 0U);
+    EXPECT_NE(vehicle_->last_setpoint.type_mask & pmc::kIgnoreYawRateBit, 0U);
+    EXPECT_DOUBLE_EQ(vehicle_->last_setpoint.yaw_rate, 0.0);
+    EXPECT_FALSE(vehicle_->failed);
 }
 
 }  // namespace

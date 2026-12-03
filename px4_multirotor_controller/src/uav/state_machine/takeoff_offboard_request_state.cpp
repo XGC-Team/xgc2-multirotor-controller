@@ -61,7 +61,7 @@ void TakeoffOffboardRequestState::updateOffboardConfirmation() {
         return;
     }
 
-    if (sensor_data.fcu_mode == "OFFBOARD") {
+    if (sensor_data.fcu_connected && sensor_data.fcu_mode == "OFFBOARD") {
         if (confirmed_offboard_frames_ < REQUIRED_OFFBOARD_FRAMES) {
             ++confirmed_offboard_frames_;
         }

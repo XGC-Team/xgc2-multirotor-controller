@@ -96,7 +96,8 @@ DroneRosNode::DroneRosNode(ros::NodeHandle& nh)
 
     output_worker_.start();
     sensor_input_producer_->start();
-    driver_.start(toCoreTime(ros::Time::now()));
+    const Time start = toCoreTime(ros::Time::now());
+    driver_.start(start, rosLivenessTime(start));
     requestTurn();
 
     ROS_INFO("[DroneRosNode] Initialized (with async output event executor)");
@@ -129,6 +130,7 @@ DroneRosNode::~DroneRosNode() {
     ROS_INFO("[DroneRosNode] Shutting down...");
 
     deadline_->cancel();
+    steady_timer_.stop();
     {
         std::lock_guard<std::mutex> lock(turn_mutex_);
         accepting_turns_ = false;
@@ -137,6 +139,7 @@ DroneRosNode::~DroneRosNode() {
     // 显式停止异步输出事件队列
     // 关键：必须在 nh_ 析构前停止，确保后台线程不再访问 nh_
     // stop() 会阻塞等待线程完全退出，并清空待处理队列
+    controller_.revokeGroundArm();
     output_worker_.stop();
     driver_.stop();
 
@@ -161,17 +164,44 @@ void DroneRosNode::runTurn() {
         std::lock_guard<std::mutex> lock(turn_mutex_);
         turn_->beginTurn();
     }
-    const double current_time = ros::Time::now().toSec();
+    const Time current_time(ros::Time::now().toSec());
+    const Time liveness_time = rosLivenessTime(current_time);
     sensor_input_producer_->syncStats();
-    const bool continuation = driver_.update(Time(current_time));
+    const bool continuation = driver_.update(current_time, liveness_time);
     dispatchOutputEffects(controller_.flightEffects());
     sensor_input_producer_->resetNewFlags();
-    armDeadline();
+    armDeadline(current_time, liveness_time);
     if (continuation) requestTurn();
 }
 
-void DroneRosNode::armDeadline() {
+void DroneRosNode::armDeadline(const Time& domain_turn, const Time& liveness_turn) {
     const auto next = driver_.nextWake(true);
+    if (ros::Time::isSystemTime()) {
+        const uint64_t steady_now = rosLivenessTime(domain_turn).toNSec();
+        const uint64_t turn_ns = domain_turn.toNSec();
+        const uint64_t remaining = next && *next > turn_ns ? *next - turn_ns : 0;
+        const uint64_t due = liveness_turn.toNSec() + remaining;
+        if (!next || due <= steady_now) {
+            steady_timer_.stop();
+            armed_steady_ns_.reset();
+            if (next) requestTurn();
+            return;
+        }
+        // An already-earlier wake can reevaluate a postponed obligation. Keeping it also
+        // avoids timer churn when more sensor messages arrive before that wake.
+        if (armed_steady_ns_ && *armed_steady_ns_ <= due) return;
+        steady_timer_.stop();
+        armed_steady_ns_ = due;
+        ros::WallDuration delay;
+        delay.fromNSec(static_cast<int64_t>(due - steady_now));
+        steady_timer_ = nh_.createSteadyTimer(delay, [this, due](const ros::SteadyTimerEvent&) {
+            if (armed_steady_ns_ == due) {
+                armed_steady_ns_.reset();
+                requestTurn();
+            }
+        }, true);
+        return;
+    }
     const uint64_t now = ros::Time::now().toNSec();
     if (!next || *next <= now) {
         deadline_->cancel();

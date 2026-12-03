@@ -1,5 +1,7 @@
 #pragma once
 
+#include "px4_multirotor_controller/common/heading.h"
+
 #include <Eigen/Dense>
 #include <algorithm>
 #include <cmath>
@@ -15,20 +17,28 @@ inline double clamp(double value, double min_value, double max_value) {
     return std::max(min_value, std::min(max_value, value));
 }
 
+// Constant-work finite-guarded wrap onto (-pi, pi] (replaces unbounded while-loop).
 inline double normalizeAngle(double angle) {
-    while (angle > M_PI) {
-        angle -= 2.0 * M_PI;
-    }
-    while (angle < -M_PI) {
-        angle += 2.0 * M_PI;
-    }
-    return angle;
+    return wrapPi(angle);
 }
 
 inline double quaternionToYaw(double qx, double qy, double qz, double qw) {
-    const double siny_cosp = 2.0 * (qw * qz + qx * qy);
-    const double cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz);
-    return std::atan2(siny_cosp, cosy_cosp);
+    double yaw = 0.0;
+    if (tryQuaternionToYaw(qx, qy, qz, qw, yaw)) {
+        return yaw;
+    }
+    if (!std::isfinite(qx) || !std::isfinite(qy) || !std::isfinite(qz) || !std::isfinite(qw)) {
+        return 0.0;
+    }
+    const double norm = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+    if (!std::isfinite(norm) || norm <= 1.0e-12) {
+        return 0.0;
+    }
+    const double x = qx / norm;
+    const double y = qy / norm;
+    const double z = qz / norm;
+    const double w = qw / norm;
+    return wrapPi(std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z)));
 }
 
 inline double sign(double value) {

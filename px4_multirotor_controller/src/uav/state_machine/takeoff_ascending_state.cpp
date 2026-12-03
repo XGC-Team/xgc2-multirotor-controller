@@ -45,11 +45,9 @@ void TakeoffAscendingState::onTick() {
 
 void TakeoffAscendingState::onEvent(FlightCommand command) {
     if (command == FlightCommand::Track) {
-        controller_.requestCustom1Tracking();
-        if (!controller_.custom1ReferenceReady()) {
-            controller_.logWarn(
-                "[TakeoffAscendingState] custom1 latched; waiting for ready initial reference");
-        }
+        controller_.logWarn(
+            "[TakeoffAscendingState] Ignoring Track command during ascent; reach Hover at "
+            "intended takeoff target altitude before requesting Custom1");
     }
     return;
 }

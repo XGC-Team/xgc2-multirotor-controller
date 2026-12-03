@@ -21,6 +21,9 @@ std::optional<double> TakeoffInitState::nextWake() const {
 
 void TakeoffInitState::onEnter() {
     controller_.logInfo("[TakeoffInitState] Entering Takeoff Initialization");
+    controller_.clearCustom1Request();
+    controller_.clearHandoffHoverPosition();
+    controller_.resetYawSmoother();
 
     skip_altctl_gate_ = controller_.getConfig().skip_takeoff_init_disarm;
     altctl_frame_count_ = skip_altctl_gate_ ? REQUIRED_ALTCTL_FRAMES : 0;
@@ -60,6 +63,7 @@ void TakeoffInitState::configureTakeoffSetpoint() {
     setpoint.qz = 0.0;
     setpoint.qw = 1.0;
     setpoint.yaw_rate = 0.0;
+    setpoint.coordinate_frame = 1;
     setpoint.type_mask = TAKEOFF_POSITION_TYPE_MASK;
 
     if (target_altitude_ > configured_target_altitude) {
@@ -114,7 +118,7 @@ void TakeoffInitState::updateAltctlConfirmation() {
         return;
     }
 
-    if (sensor_data.fcu_mode == "ALTCTL") {
+    if (sensor_data.fcu_connected && sensor_data.fcu_mode == "ALTCTL") {
         altctl_frame_count_ = std::min(altctl_frame_count_ + 1, REQUIRED_ALTCTL_FRAMES);
         controller_.logInfo("[TakeoffInitState] Received ALTCTL frame %d/%d", altctl_frame_count_,
                             REQUIRED_ALTCTL_FRAMES);

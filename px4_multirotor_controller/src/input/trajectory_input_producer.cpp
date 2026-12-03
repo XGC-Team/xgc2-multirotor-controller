@@ -15,9 +15,12 @@ TrajectoryInputProducer::TrajectoryInputProducer(ros::NodeHandle& nh, DroneContr
                                                  SensorData& sensor_data,
                                                  uint32_t queue_size,
                                                  std::function<void()> on_input)
-    : controller_(controller), sensor_data_(sensor_data), on_input_(std::move(on_input)) {
-    alg_setpoint_sub_ = nh.subscribe("alg/setpoint_raw/local", queue_size,
-                                     &TrajectoryInputProducer::algSetpointCallback, this);
+    : controller_(controller), sensor_data_(sensor_data), on_input_(std::move(on_input)),
+      receipt_queue_(*nh.getCallbackQueue()), receipt_node_(nh) {
+    receipt_node_.setCallbackQueue(&receipt_queue_);
+    alg_setpoint_sub_ = receipt_node_.subscribe<mavros_msgs::PositionTarget>(
+        "alg/setpoint_raw/local", queue_size, withRosReceipt<mavros_msgs::PositionTarget>(
+            [this](const auto& msg, const auto& times) { algSetpointCallback(msg, times); }));
     active_analytic_sub_ =
         nh.subscribe("alg/multirotor_reference_trajectory/active/analytic", queue_size,
                      &TrajectoryInputProducer::activeAnalyticCallback, this);
@@ -25,13 +28,15 @@ TrajectoryInputProducer::TrajectoryInputProducer(ros::NodeHandle& nh, DroneContr
         nh.subscribe("alg/multirotor_reference_trajectory/active/sampled", queue_size,
                      &TrajectoryInputProducer::activeSampledCallback, this);
     if (controller_.getConfig().hover_thrust.source == HoverThrustSource::EXTERNAL) {
-        hover_thrust_sub_ = nh.subscribe("hover_thrust/estimate_state", queue_size,
-                                         &TrajectoryInputProducer::hoverThrustCallback, this);
+        using Estimate = hover_thrust_estimator_msgs::HoverThrustEstimate;
+        hover_thrust_sub_ = receipt_node_.subscribe<Estimate>(
+            "hover_thrust/estimate_state", queue_size, withRosReceipt<Estimate>(
+                [this](const auto& msg, const auto& times) { hoverThrustCallback(msg, times); }));
     }
 }
 
 void TrajectoryInputProducer::algSetpointCallback(
-    const mavros_msgs::PositionTarget::ConstPtr& msg) {
+    const mavros_msgs::PositionTarget::ConstPtr& msg, const SensorReceiptQueue::Receipt& times) {
     if (!msg) {
         ROS_ERROR("[TrajectoryInputProducer] Received null alg setpoint message");
         return;
@@ -46,9 +51,15 @@ void TrajectoryInputProducer::algSetpointCallback(
     ingress.type_mask = msg->type_mask;
     ingress.coordinate_frame = msg->coordinate_frame;
     ingress.header_stamp = msg->header.stamp.isZero() ? Time() : toCoreTime(msg->header.stamp);
-    ingress.receipt_time = toCoreTime(ros::Time::now());
+    ingress.receipt_time = times.domain;
+    if (ros::Time::isSystemTime()) ingress.steady_receipt_s = times.liveness.toSec();
+    ingress.delivery_delay_s = rosLivenessTime(toCoreTime(ros::Time::now())).toSec() -
+                               times.liveness.toSec();
     switch (ingestPlannerSetpoint(controller_, ingress)) {
         case PlannerSetpointResult::kNotUsed:
+            return;
+        case PlannerSetpointResult::kRejectedCoordinateFrame:
+            ROS_WARN_THROTTLE(1.0, "[TrajectoryInputProducer] unsupported PositionTarget coordinate frame");
             return;
         case PlannerSetpointResult::kRejectedSmcFrame:
             ROS_WARN_THROTTLE(1.0,
@@ -57,8 +68,12 @@ void TrajectoryInputProducer::algSetpointCallback(
             return;
         case PlannerSetpointResult::kRejectedEffectiveTime:
             ROS_WARN_THROTTLE(1.0,
-                              "[TrajectoryInputProducer] effective-time setpoint needs a finite "
-                              "PVA and a non-zero header stamp");
+                              "[TrajectoryInputProducer] invalid, expired, duplicate, or excessively early planner stage");
+            return;
+        case PlannerSetpointResult::kRejectedOutOfBounds:
+            ROS_WARN_THROTTLE(1.0,
+                              "[TrajectoryInputProducer] rejected planner setpoint: non-finite, "
+                              "outside control_bounds, or excessive velocity/acceleration");
             return;
         case PlannerSetpointResult::kCached:
             if (on_input_) on_input_();
@@ -95,11 +110,14 @@ void TrajectoryInputProducer::activeSampledCallback(
 }
 
 void TrajectoryInputProducer::hoverThrustCallback(
-    const hover_thrust_estimator_msgs::HoverThrustEstimate::ConstPtr& msg) {
-    // No message is an unusable estimate, like one that is out of range.
+    const hover_thrust_estimator_msgs::HoverThrustEstimate::ConstPtr& msg,
+    const SensorReceiptQueue::Receipt& times) {
+    const double delay = rosLivenessTime(toCoreTime(ros::Time::now())).toSec() - times.liveness.toSec();
+    if (delay > controller_.getConfig().nmpc.hover_thrust_timeout) return;
+    // Unstamped estimates inherit their transport receipt, including time spent in the owner queue.
     ingestHoverThrust(
         sensor_data_, msg ? msg->hover_thrust : std::nan(""), msg ? msg->flags : 0U,
-        msg ? msg->header.stamp.toSec() : 0.0, ros::Time::now().toSec());
+        msg ? msg->header.stamp.toSec() : 0.0, times.domain.toSec());
     if (on_input_) on_input_();
 }
 

@@ -17,7 +17,8 @@ namespace px4_multirotor_controller {
 namespace detail {
 
 inline bool sendArmDisarmCommand(ros::ServiceClient* client, bool arm, const char* log_prefix,
-                                 const NormalDisarmTrace* trace = nullptr) {
+                                 const NormalDisarmTrace* trace = nullptr,
+                                 const GroundArmAuthorization& authorization = {}) {
     if (!client) {
         ROS_ERROR("[%s] Service client not set!", log_prefix);
         return false;
@@ -35,6 +36,20 @@ inline bool sendArmDisarmCommand(ros::ServiceClient* client, bool arm, const cha
     srv.request.param6 = 0.0;
     srv.request.param7 = 0.0;
 
+    // Dispatch is the last cancellable point. Never hold the owner across an RPC.
+    if (arm && !authorization.valid()) {
+        const auto owner = authorization.epoch.lock();
+        const bool has_owner = static_cast<bool>(owner);
+        const bool expired = GroundArmAuthorization::Clock::now() >= authorization.expires;
+        const uint64_t current_gen = has_owner ? owner->generation.load() : 0;
+        const bool revoked = has_owner && (current_gen != authorization.generation);
+        ROS_WARN("[%s] Suppressed ARM dispatch: authorization invalid "
+                 "(has_epoch=%d expired=%d revoked=%d ticket_gen=%llu current_gen=%llu)",
+                 log_prefix, has_owner ? 1 : 0, expired ? 1 : 0, revoked ? 1 : 0,
+                 static_cast<unsigned long long>(authorization.generation),
+                 static_cast<unsigned long long>(current_gen));
+        return false;
+    }
     const bool replied = client->call(srv);
     if (!arm && trace && trace->sequence != 0) {
         const auto owner = normalDisarmIdentity(*trace, client->getService(),

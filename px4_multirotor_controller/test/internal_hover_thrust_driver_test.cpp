@@ -18,6 +18,28 @@ TEST(InternalHoverThrust, DefaultExternalDoesNotCreateRuntime) {
     driver.stop();
 }
 
+TEST(LocalFeedback, PhysicalCalibratedImuRejectsFrozenAndMalformedSamplesWithoutRefreshing) {
+    SensorData sensor;
+    sensor.requires_calibrated_imu = true;
+    ControllerDriver driver(sensor);
+    driver.start(Time(100.0));
+    BodyInertialInput imu;
+    imu.stamp_sec = 100.0;
+    const double gravity = driver.controller().getConfig().nmpc.gravity;
+    imu.orientation = Eigen::AngleAxisd(0.4, Eigen::Vector3d::UnitX());
+    imu.specific_force = imu.orientation.conjugate() * (gravity * Eigen::Vector3d::UnitZ());
+    ASSERT_TRUE(driver.ingestBodyImu(imu, 100.0, 50.0));
+    EXPECT_LT(sensor.mavros_world_acceleration.norm(), 1e-9);
+    EXPECT_FALSE(driver.ingestBodyImu(imu, 100.1, 50.1));
+    imu.stamp_sec = 100.2;
+    imu.specific_force.x() = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(driver.ingestBodyImu(imu, 100.2, 50.2));
+    EXPECT_DOUBLE_EQ(*sensor.calibrated_imu_monotonic_s, 50.0);
+    EXPECT_DOUBLE_EQ(*sensor.calibrated_imu_rx_s, 100.0);
+    EXPECT_LT(sensor.mavros_world_acceleration.norm(), 1e-9);
+    driver.stop();
+}
+
 TEST(InternalHoverThrust, SameRuntimeSameSamplesSameEstimatesAndPublicationGates) {
     SensorData sensor;
     ControllerDriver driver(sensor);

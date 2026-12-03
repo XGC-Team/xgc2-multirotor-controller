@@ -42,14 +42,17 @@ void SensorStatistics::start(const Time& now) {
     next_heartbeat_ = now + Duration(1.0);
     started_ = true;
 }
-void SensorStatistics::observe(SensorStream stream, const Time& receipt) {
+void SensorStatistics::observe(SensorStream stream, const Time& receipt,
+                               const std::optional<Time>& liveness_receipt) {
     auto& track = tracks_.at(static_cast<unsigned>(stream));
-    const double dt = track.last.isZero() ? 0.0 : (receipt - track.last).toSec();
-    track.times.push_back(receipt);
+    const Time clock = liveness_receipt.value_or(receipt);
+    const double dt = track.last.isZero() ? 0.0 : (clock - track.last).toSec();
+    track.times.push_back(clock);
     track.dt.push_back(dt);
     if (track.times.size() > 10) { track.times.pop_front(); track.dt.pop_front(); }
-    track.last = receipt;
+    track.last = clock;
     track.stats->last_message_time = receipt;
+    track.stats->last_liveness_time = clock;
     track.stats->is_active = true;
     track.stats->is_new = true;
 }
@@ -82,9 +85,9 @@ void SensorStatistics::updateHeartbeats(const Time& now) {
         track.stats->time_since_last_msg = elapsed;
         if (isPoseStreamIndex(i)) {
             track.stats->is_active =
-                now < (track.times.back() + pose_timeout) && elapsed < pose_stale_timeout_s_;
+                now <= (track.times.back() + pose_timeout);
         } else {
-            track.stats->is_active = elapsed <= 2.5;
+            track.stats->is_active = elapsed <= kSensorHeartbeatTimeoutS;
         }
     }
 }
@@ -94,7 +97,7 @@ void SensorStatistics::updatePoseTimeouts(const Time& now) {
         auto& track = tracks_[i];
         if (track.times.empty() || !track.stats->is_active) continue;
         const double elapsed = (now - track.times.back()).toSec();
-        if (now >= (track.times.back() + pose_timeout) || elapsed >= pose_stale_timeout_s_) {
+        if (now > track.times.back() + pose_timeout) {
             track.stats->time_since_last_msg = elapsed;
             track.stats->is_active = false;
         }
@@ -120,7 +123,7 @@ std::optional<Time> SensorStatistics::nextWake() const {
     for (const std::size_t i : kPoseStreamIndices) {
         const auto& track = tracks_[i];
         if (track.stats->is_active && !track.times.empty()) {
-            due = std::min(due, track.times.back() + pose_timeout);
+            due = std::min(due, track.times.back() + pose_timeout + Duration(0, 1));
         }
     }
     return due;

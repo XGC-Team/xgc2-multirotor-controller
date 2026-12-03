@@ -329,7 +329,7 @@ class ControllerModule {
         if (!relevant_input &&
             (ctx->reasons & (XGC2_STEP_WAKE | XGC2_STEP_DEADLINE | XGC2_STEP_CONFIG)) == 0)
             return XGC2_OK;
-        const bool continuation = rt.driver.update(now);
+        const bool continuation = rt.driver.update(now, now);
         const auto& effects = rt.driver.controller().flightEffects();
         wrote_ = write_failed_ = false;
         for (const auto& effect : effects) {
@@ -436,7 +436,8 @@ class ControllerModule {
         }
         const pmc::Time receipt = time(input.view.stamp_ns);
         const double receipt_sec = receipt.toSec();
-        if (input.port < kStatisticsStreams && input.port != kLocalPose && input.port != kVrpnPose) {
+        if (input.port < kStatisticsStreams && input.port != kLocalPose &&
+            input.port != kVrpnPose && input.port != kFcuState) {
             rt.driver.statistics().observe(static_cast<pmc::SensorStream>(input.port), receipt);
         }
         pmc::SensorData& sensor = rt.sensor;
@@ -479,7 +480,7 @@ class ControllerModule {
                 const auto ingress = pmc::ingestLocalPoseSample(
                     sensor, m.stamp_sec, m.stamp_nsec, receipt_sec, m.position[0], m.position[1],
                     m.position[2], m.orientation_xyzw[0], m.orientation_xyzw[1],
-                    m.orientation_xyzw[2], m.orientation_xyzw[3]);
+                    m.orientation_xyzw[2], m.orientation_xyzw[3], receipt_sec);
                 if (ingress == pmc::PoseIngressResult::RejectedInvalid) {
                     if (((sensor.local_pose_invalid_count - 1U) % 50U) == 0U) {
                         log(kLogWarn, "rejected invalid local_pose SE(3) sample (count=" +
@@ -490,21 +491,23 @@ class ControllerModule {
                 if (ingress == pmc::PoseIngressResult::AcceptedNonFreshStamp) {
                     break;
                 }
+                rt.driver.confirmPendingNativePv(receipt_sec);
                 rt.driver.statistics().observe(pmc::SensorStream::LocalPose, receipt);
                 break;
             }
             case kLocalVelocity: {
                 const auto& m = *static_cast<const xgc2_px4_velocity_v1*>(data);
-                sensor.local_vx = m.linear[0];
-                sensor.local_vy = m.linear[1];
-                sensor.local_vz = m.linear[2];
+                rt.driver.ingestNativeLocalVelocity(Eigen::Vector3d(m.linear[0], m.linear[1], m.linear[2]),
+                    pmc::Time(m.stamp_sec, m.stamp_nsec).toNSec(), receipt_sec);
                 break;
             }
             case kLocalPv: {
                 const auto& m = *static_cast<const xgc2_px4_local_pv_v1*>(data);
+                const uint64_t stamp_ns = pmc::Time(m.stamp_sec, m.stamp_nsec).toNSec();
                 rt.driver.ingestPairedLocalPv(
                     Eigen::Vector3d(m.position[0], m.position[1], m.position[2]),
-                    Eigen::Vector3d(m.velocity[0], m.velocity[1], m.velocity[2]));
+                    Eigen::Vector3d(m.velocity[0], m.velocity[1], m.velocity[2]),
+                    receipt_sec, stamp_ns, receipt_sec, /*require_accepted_pose_match=*/false);
                 break;
             }
             case kImu:
@@ -512,11 +515,14 @@ class ControllerModule {
                 break;
             case kFcuState: {
                 const auto& m = *static_cast<const xgc2_px4_fcu_state_v1*>(data);
-                sensor.fcu_connected = m.connected != 0;
+                const auto mode = boundedString(m.mode, sizeof m.mode);
+                rt.driver.controller().observeGroundFcuStatus(m.connected != 0, m.armed != 0, mode);
+                rt.driver.statistics().observe(pmc::SensorStream::State, receipt);
+                pmc::ingestFcuConnection(sensor, m.connected != 0, receipt_sec, receipt_sec);
                 sensor.fcu_armed = m.armed != 0;
                 sensor.fcu_guided = m.guided != 0;
                 sensor.fcu_manual_input = m.manual_input != 0;
-                sensor.fcu_mode = boundedString(m.mode, sizeof m.mode);
+                sensor.fcu_mode = mode;
                 sensor.fcu_system_status = m.system_status;
                 break;
             }
@@ -530,7 +536,7 @@ class ControllerModule {
                 const auto ingress = pmc::ingestVrpnPoseSample(
                     sensor, m.stamp_sec, m.stamp_nsec, receipt_sec, m.position[0], m.position[1],
                     m.position[2], m.orientation_xyzw[0], m.orientation_xyzw[1],
-                    m.orientation_xyzw[2], m.orientation_xyzw[3]);
+                    m.orientation_xyzw[2], m.orientation_xyzw[3], receipt_sec);
                 if (ingress == pmc::PoseIngressResult::RejectedInvalid) {
                     if (((sensor.vrpn_pose_invalid_count - 1U) % 50U) == 0U) {
                         log(kLogWarn, "rejected invalid vrpn_pose SE(3) sample (count=" +
@@ -538,7 +544,7 @@ class ControllerModule {
                     }
                     break;
                 }
-                if (ingress == pmc::PoseIngressResult::AcceptedNonFreshStamp) {
+                if (!pmc::isPoseIngressAccepted(ingress)) {
                     break;
                 }
                 rt.driver.statistics().observe(pmc::SensorStream::Pose, receipt);
@@ -608,6 +614,9 @@ class ControllerModule {
         switch (pmc::ingestPlannerSetpoint(rt.driver.controller(), ingress)) {
             case pmc::PlannerSetpointResult::kNotUsed:
                 break;
+            case pmc::PlannerSetpointResult::kRejectedCoordinateFrame:
+                log(kLogWarn, "unsupported PositionTarget coordinate frame");
+                break;
             case pmc::PlannerSetpointResult::kRejectedSmcFrame:
                 log(kLogWarn,
                     "SMC rejected PositionTarget: need world frame 1 and every P/V/A axis, with "
@@ -615,7 +624,11 @@ class ControllerModule {
                 break;
             case pmc::PlannerSetpointResult::kRejectedEffectiveTime:
                 log(kLogWarn,
-                    "effective-time setpoint needs a finite PVA and a non-zero header stamp");
+                    "invalid, expired, duplicate, or excessively early planner stage");
+                break;
+            case pmc::PlannerSetpointResult::kRejectedOutOfBounds:
+                log(kLogWarn,
+                    "planner setpoint rejected: non-finite, outside control_bounds, or absurd v/a");
                 break;
             case pmc::PlannerSetpointResult::kCached:
                 break;
@@ -679,6 +692,7 @@ class ControllerModule {
                 return true;
             });
         } else if (const auto* arm = std::get_if<pmc::FlightArmRequest>(&effect)) {
+            if (arm->arm && !arm->authorization.valid()) return;
             write<xgc2_px4_fcu_request_v1>(kFcuRequest, now_ns, [&](auto& m) {
                 std::memset(&m, 0, sizeof m);
                 stamp(now, m.stamp_sec, m.stamp_nsec);

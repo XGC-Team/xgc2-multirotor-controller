@@ -22,7 +22,6 @@ class LandingState {
     void onTick();
     void onExit();
     std::optional<double> nextWake() const;
-    std::optional<double> timeoutAfterEntry() const;
 
    private:
     // 退出原因枚举
@@ -46,8 +45,9 @@ class LandingState {
     DroneController& controller_;
     Setpoint landing_setpoint_;                                 // 降落设定点
     double initial_altitude_{0.0};                              // 初始高度
-    ControllerTimer log_timer_;               // 日志节流计时器
-    ControllerTimer setpoint_publish_timer_;  // Setpoint 输出事件节流计时器
+    double last_log_s_{0.0};
+    double entry_s_{0.0};
+    double last_setpoint_s_{0.0};
     double max_landing_duration_{LANDING_TIMEOUT};
     static constexpr uint16_t LANDING_VELOCITY_TYPE_MASK = 0b110111000111;
     static constexpr double LANDING_ALTITUDE_THRESHOLD = 0.3;  // 切换下降速度的高度阈值

@@ -1,4 +1,13 @@
 <launch>
   <test test-name="controller_ros_scheduler" pkg="px4_multirotor_controller"
-        type="controller_ros_scheduler_test" time-limit="30" />
+        type="controller_ros_scheduler_test" time-limit="30"
+        args="--gtest_filter=ControllerRosScheduler.RealNodeUsesInputAndDeadlineWithoutPausedClockPump" />
+  <test test-name="controller_steady_scheduler" pkg="px4_multirotor_controller"
+        type="controller_ros_scheduler_test" time-limit="30"
+        args="--gtest_filter=ControllerRosScheduler.SystemClockSilentPoseExpiresWithoutNewInputs">
+    <remap from="/command" to="/steady_scheduler/command" />
+  </test>
+  <test test-name="controller_sensor_backlog" pkg="px4_multirotor_controller"
+        type="controller_ros_scheduler_test" time-limit="25"
+        args="--gtest_filter=ControllerRosScheduler.QueuedPhysicalSensorsKeepTransportReceiptThroughExactTime" />
 </launch>

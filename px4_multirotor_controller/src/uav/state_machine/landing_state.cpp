@@ -13,16 +13,17 @@ namespace px4_multirotor_controller {
 LandingState::LandingState(DroneController& controller) : controller_(controller) {}
 
 std::optional<double> LandingState::nextWake() const {
-    return earlierDeadline(setpoint_publish_timer_.dueAt(SETPOINT_PUBLISH_INTERVAL),
-                           log_timer_.dueAt(1.0));
-}
-
-std::optional<double> LandingState::timeoutAfterEntry() const {
-    return timeout_reported_ ? std::nullopt : std::optional<double>{max_landing_duration_};
+    auto due = earlierDeadline(controller_.intervalDeadline(last_setpoint_s_, SETPOINT_PUBLISH_INTERVAL),
+                               controller_.intervalDeadline(last_log_s_, 1.0));
+    if (!timeout_reported_)
+        due = earlierDeadline(due, controller_.intervalDeadline(entry_s_, max_landing_duration_));
+    return due;
 }
 
 void LandingState::onEnter() {
     controller_.clearCustom1Request();
+    controller_.clearHandoffHoverPosition();
+    controller_.resetYawSmoother();
     controller_.logInfo("[LandingState] Entering Landing State");
 
     const auto& sensor_data = controller_.getSensorData();
@@ -45,8 +46,7 @@ void LandingState::onEnter() {
                         initial_altitude_, max_landing_duration_);
 
     emitLandingSetpoint();
-    setpoint_publish_timer_.start();
-    log_timer_.start();
+    entry_s_ = last_setpoint_s_ = last_log_s_ = controller_.intervalTime();
 
     touchdown_event_posted_ = false;
     timeout_reported_ = false;
@@ -66,6 +66,7 @@ double LandingState::getDescentVelocity(double altitude) {
 
 void LandingState::configureLandingSetpoint() {
     const auto& sensor_data = controller_.getSensorData();
+    landing_setpoint_.coordinate_frame = 1;
     landing_setpoint_.type_mask = LANDING_VELOCITY_TYPE_MASK;
     landing_setpoint_.x = 0.0;
     landing_setpoint_.y = 0.0;
@@ -115,13 +116,14 @@ void LandingState::updateDescentVelocityIfNeeded() {
 }
 
 void LandingState::publishSetpointIfDue() {
-    if (shouldRunEvery(setpoint_publish_timer_, SETPOINT_PUBLISH_INTERVAL, true)) {
+    if (controller_.intervalTime() >= controllerDueAt(last_setpoint_s_, SETPOINT_PUBLISH_INTERVAL)) {
+        last_setpoint_s_ = controller_.intervalTime();
         emitLandingSetpoint();
     }
 }
 
 void LandingState::logStatusIfDue() {
-    if (log_timer_.elapsed().count() < 1.0) {
+    if (controller_.intervalTime() < controllerDueAt(last_log_s_, 1.0)) {
         return;
     }
 
@@ -132,15 +134,14 @@ void LandingState::logStatusIfDue() {
         sensor_checks::worldZ(sensor_data, controller_.getConfig().tracking_backend),
         landing_setpoint_.vz, confirmed_landed_frames_, CONSECUTIVE_SETTLED_FRAMES,
         disarm_requested_ ? "yes (awaiting telemetry)" : "no");
-    log_timer_.reset();
+    last_log_s_ = controller_.intervalTime();
 }
 
 void LandingState::reportTimeoutIfNeeded() {
     if (timeout_reported_) {
         return;
     }
-    const double elapsed_time =
-        std::chrono::duration<double>(controller_.flightElapsed()).count();
+    const double elapsed_time = controller_.intervalTime() - entry_s_;
     if (elapsed_time < max_landing_duration_) {
         return;
     }
@@ -156,15 +157,6 @@ bool LandingState::localPositionHealthy() const {
         return false;
     }
     const auto& sensor = controller_.getSensorData();
-    const auto& safety = controller_.getConfig().safety;
-    const double now = controller_.getCurrentTime();
-    if (sensor.local_pose_invalid || !sensor.local_pos_stats.is_active) {
-        return false;
-    }
-    if (sensor.last_valid_local_rx_s &&
-        (now - *sensor.last_valid_local_rx_s) >= safety.pose_stale_timeout_s) {
-        return false;
-    }
     if (!std::isfinite(sensor.local_x) || !std::isfinite(sensor.local_y) ||
         !std::isfinite(sensor.local_z)) {
         return false;
@@ -246,8 +238,6 @@ void LandingState::postTouchdownOnce() {
 
 void LandingState::onExit() {
     controller_.logInfo("[LandingState] Exiting Landing State");
-    log_timer_.stop();
-    setpoint_publish_timer_.stop();
 
     if (exit_reason_ == ExitReason::TOUCHDOWN) {
         controller_.logInfo("[LandingState] Landing complete: fresh FCU disarm confirmed");

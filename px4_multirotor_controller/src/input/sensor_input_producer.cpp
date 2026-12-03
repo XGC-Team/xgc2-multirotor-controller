@@ -3,6 +3,8 @@
 #include <ros/ros.h>
 #include <boost/bind/bind.hpp>
 
+#include <algorithm>
+#include <string_view>
 #include <utility>
 
 #include "px4_multirotor_controller/common/state_estimate_status.h"
@@ -11,6 +13,14 @@
 #include "px4_multirotor_controller/ros_time_conversion.h"
 
 namespace px4_multirotor_controller {
+namespace {
+
+std::string_view frameName(std::string_view frame) {
+    if (!frame.empty() && frame.front() == '/') frame.remove_prefix(1);
+    return frame;
+}
+
+}  // namespace
 
 SensorInputProducer::SensorInputProducer(ros::NodeHandle& nh, SensorData& sensor_data,
                                          ros1_utils::PositionQualityStats& vrpn_quality_stats,
@@ -18,6 +28,7 @@ SensorInputProducer::SensorInputProducer(ros::NodeHandle& nh, SensorData& sensor
                                          std::function<void()> on_state_message,
                                          ControllerDriver* driver, std::function<void()> on_input)
     : driver_(driver),
+      receipt_queue_(*nh.getCallbackQueue()),
       nh_(nh),
       sensor_data_(sensor_data),
       vrpn_quality_stats_(vrpn_quality_stats),
@@ -25,6 +36,7 @@ SensorInputProducer::SensorInputProducer(ros::NodeHandle& nh, SensorData& sensor
       on_state_message_(std::move(on_state_message)),
       on_input_(std::move(on_input)),
       statistics_(statistics) {
+    nh_.setCallbackQueue(&receipt_queue_);
     statistics_.setQualityOutput(SensorStream::Pose, &vrpn_quality_stats_.effective_frequency_hz);
 }
 
@@ -59,24 +71,31 @@ void SensorInputProducer::start() {
         return;
     }
 
+    sensor_data_.requires_calibrated_imu = driver_ && driver_->controller().getConfig().pose_source == "physical";
     if (sensor_data_.feedback_source == FeedbackSource::RIGID_ESTIMATE) {
-        subscribers_.push_back(nh_.subscribe<rigid_state_estimator_msgs::RigidStateEstimate>(
-            state_estimate_topic_, queue_size_,
-            [this](const rigid_state_estimator_msgs::RigidStateEstimate::ConstPtr& message) {
-                statistics_.observe(SensorStream::Estimate, toCoreTime(ros::Time::now()));
-                stateEstimateCallback(message);
+        using Estimate = rigid_state_estimator_msgs::RigidStateEstimate;
+        subscribers_.push_back(nh_.subscribe<Estimate>(state_estimate_topic_, queue_size_,
+            withRosReceipt<Estimate>([this](const auto& msg, const auto& times) {
+                statistics_.observe(SensorStream::Estimate, times.domain, times.liveness);
+                stateEstimateCallback(msg);
                 if (on_input_) on_input_();
-            }));
+            })));
     }
-    auto on_position = [this](const geometry_msgs::PoseStamped::ConstPtr& message) {
-        localPosCallback(message);
+    auto on_position = withRosReceipt<geometry_msgs::PoseStamped>([this](const auto& message, const auto& times) {
+        localPosCallback(message, times);
         if (on_input_) on_input_();
-    };
-    auto on_velocity = [this](const geometry_msgs::TwistStamped::ConstPtr& message) {
-        statistics_.observe(SensorStream::LocalVelocity, toCoreTime(ros::Time::now()));
+    });
+    auto on_velocity = withRosReceipt<geometry_msgs::TwistStamped>([this](const auto& message, const auto& times) {
+        statistics_.observe(SensorStream::LocalVelocity, times.domain, times.liveness);
         velocityCallback(message);
+        if (local_pv_sync_) {
+            driver_->observeVelocityEpoch({message->twist.linear.x, message->twist.linear.y,
+                                           message->twist.linear.z},
+                                          message->header.stamp.toNSec(), times.liveness.toSec());
+            rememberHalf(velocity_halves_, message, times.domain, times.liveness);
+        }
         if (on_input_) on_input_();
-    };
+    });
     if (driver_ && usesPairedPvaTracking(driver_->controller().getConfig().tracking_backend)) {
         paired_position_ = std::make_unique<message_filters::Subscriber<geometry_msgs::PoseStamped>>(
             nh_, "mavros/local_position/pose", queue_size_);
@@ -98,33 +117,43 @@ void SensorInputProducer::start() {
             "mavros/local_position/velocity_local", queue_size_, on_velocity));
     }
     subscribers_.push_back(nh_.subscribe<sensor_msgs::Imu>(
-        "mavros/imu/data", queue_size_, [this](const sensor_msgs::Imu::ConstPtr& message) {
-            statistics_.observe(SensorStream::Imu, toCoreTime(ros::Time::now()));
-            imuCallback(message);
-            if (driver_)
-                driver_->onFreshImu();
+        "mavros/imu/data", queue_size_, withRosReceipt<sensor_msgs::Imu>([this](const auto& msg, const auto& times) {
+            if (imuCallback(msg, times.domain, times.liveness)) {
+                statistics_.observe(SensorStream::Imu, times.domain, times.liveness);
+                if (driver_) driver_->onFreshImu();
+            }
             if (on_input_) on_input_();
-        }));
+        })));
     subscribers_.push_back(nh_.subscribe<mavros_msgs::State>(
-        "mavros/state", queue_size_, [this](const mavros_msgs::State::ConstPtr& message) {
-            statistics_.observe(SensorStream::State, toCoreTime(ros::Time::now()));
-            stateCallback(message);
+        "mavros/state", queue_size_, withRosReceipt<mavros_msgs::State>([this](const auto& msg, const auto& times) {
+            if (!msg) return;
+            if (driver_) driver_->controller().observeGroundFcuStatus(msg->connected, msg->armed, msg->mode);
+            statistics_.observe(SensorStream::State, times.domain, times.liveness);
+            ingestFcuConnection(sensor_data_, msg->connected, times.domain.toSec(), times.liveness.toSec());
+            stateCallback(msg);
             if (on_input_) on_input_();
-        }));
+        })));
     subscribers_.push_back(nh_.subscribe<sensor_msgs::BatteryState>(
-        "mavros/battery", queue_size_, [this](const sensor_msgs::BatteryState::ConstPtr& message) {
-            statistics_.observe(SensorStream::Battery, toCoreTime(ros::Time::now()));
-            batteryCallback(message);
-        }));
+        "mavros/battery", queue_size_, withRosReceipt<sensor_msgs::BatteryState>([this](const auto& msg, const auto& times) {
+            statistics_.observe(SensorStream::Battery, times.domain, times.liveness);
+            batteryCallback(msg);
+        })));
     subscribers_.push_back(nh_.subscribe<geometry_msgs::PoseStamped>(
-        vrpn_pose_topic_, queue_size_, [this](const geometry_msgs::PoseStamped::ConstPtr& message) {
-            vrpnPoseCallback(message);
+        vrpn_pose_topic_, queue_size_, withRosReceipt<geometry_msgs::PoseStamped>([this](const auto& msg, const auto& times) {
+            vrpnPoseCallback(msg, times);
             if (on_input_) on_input_();
-        }));
+        })));
     if (driver_ && driver_->internalHoverThrust()) {
         subscribers_.push_back(nh_.subscribe<mavros_msgs::AttitudeTarget>(
             "mavros/setpoint_raw/target_attitude", queue_size_,
-            &SensorInputProducer::targetAttitudeCallback, this));
+            withRosReceipt<mavros_msgs::AttitudeTarget>([this](const auto& msg, const auto& times) {
+                if (!msg) return;
+                const double now = times.domain.toSec();
+                const bool ignored = (msg->type_mask & mavros_msgs::AttitudeTarget::IGNORE_THRUST) != 0;
+                driver_->ingestThrust(msg->thrust, ignored,
+                                      msg->header.stamp.isZero() ? now : msg->header.stamp.toSec(), now);
+                if (on_input_) on_input_();
+            })));
     }
     started_ = true;
 }
@@ -170,13 +199,15 @@ static_assert(state_estimate::FLAG_FILTER_IMU_ONLY == Rse::FLAG_FILTER_IMU_ONLY,
 
 void SensorInputProducer::syncStats() {}  // Shared driver owns the actual stats slots.
 
-void SensorInputProducer::localPosCallback(const geometry_msgs::PoseStamped::ConstPtr& msg) {
+void SensorInputProducer::localPosCallback(const geometry_msgs::PoseStamped::ConstPtr& msg,
+        const SensorReceiptQueue::Receipt& times) {
     if (!msg) return;
-    const Time receipt = toCoreTime(ros::Time::now());
+    const auto& [receipt, liveness] = times;
+    const double rx_s = receipt.toSec();
     const auto ingress = ingestLocalPoseSample(
-        sensor_data_, msg->header.stamp.sec, msg->header.stamp.nsec, receipt.toSec(),
+        sensor_data_, msg->header.stamp.sec, msg->header.stamp.nsec, rx_s,
         msg->pose.position.x, msg->pose.position.y, msg->pose.position.z, msg->pose.orientation.x,
-        msg->pose.orientation.y, msg->pose.orientation.z, msg->pose.orientation.w);
+        msg->pose.orientation.y, msg->pose.orientation.z, msg->pose.orientation.w, liveness.toSec());
     if (ingress == PoseIngressResult::RejectedInvalid) {
         ROS_WARN_THROTTLE(
             1.0,
@@ -187,9 +218,16 @@ void SensorInputProducer::localPosCallback(const geometry_msgs::PoseStamped::Con
     if (ingress == PoseIngressResult::AcceptedNonFreshStamp) {
         return;
     }
-    statistics_.observe(SensorStream::LocalPose, receipt);
+    if (ingress == PoseIngressResult::AcceptedClockReset) {
+        ROS_WARN_THROTTLE(
+            1.0,
+            "[SensorInputProducer] Accepted local_position clock reset (count=%llu)",
+            static_cast<unsigned long long>(sensor_data_.local_clock_reset_count));
+    }
+    statistics_.observe(SensorStream::LocalPose, receipt, liveness);
+    if (local_pv_sync_) rememberHalf(pose_halves_, msg, receipt, liveness);
     if (driver_ && driver_->hoverThrustRuntime()) {
-        const double now = receipt.toSec();
+        const double now = rx_s;
         driver_->ingestAltitude(msg->pose.position.z,
                                 msg->header.stamp.isZero() ? now : msg->header.stamp.toSec(), now);
     }
@@ -201,25 +239,61 @@ void SensorInputProducer::velocityCallback(const geometry_msgs::TwistStamped::Co
     sensor_data_.local_vz = msg->twist.linear.z;
 }
 
+void SensorInputProducer::rememberHalf(std::deque<PairHalf>& halves,
+                                       const boost::shared_ptr<const void>& message,
+                                       const Time& receipt, const Time& liveness) {
+    halves.push_back({message, receipt, liveness, sensor_data_.local_pv_generation});
+    if (halves.size() > queue_size_) halves.pop_front();
+}
+
 void SensorInputProducer::localPvCallback(const geometry_msgs::PoseStamped::ConstPtr& position,
                                           const geometry_msgs::TwistStamped::ConstPtr& velocity) {
-    if (!position || !velocity ||
+    if (!position || !velocity || position->header.stamp != velocity->header.stamp ||
+        position->header.stamp.isZero() ||
+        (!position->header.frame_id.empty() && !velocity->header.frame_id.empty() &&
+         frameName(position->header.frame_id) != frameName(velocity->header.frame_id)) ||
         !isValidSe3Pose(position->pose.position.x, position->pose.position.y,
                         position->pose.position.z, position->pose.orientation.x,
                         position->pose.orientation.y, position->pose.orientation.z,
                         position->pose.orientation.w)) {
+        if (driver_) {
+            driver_->invalidatePairedLocalPv();
+        }
         return;
     }
+    // ExactTime may hold either input across an FCU disconnect or a source clock reset.
+    // Match the actual messages observed in this generation, and age the older half.
+    const auto current_half = [this](const auto& halves, const auto& msg) {
+        return std::find_if(halves.begin(), halves.end(), [&](const auto& half) {
+            return half.message.get() == msg.get() && half.generation == sensor_data_.local_pv_generation;
+        });
+    };
+    const auto pose = current_half(pose_halves_, position);
+    const auto speed = current_half(velocity_halves_, velocity);
+    if (pose == pose_halves_.end() || speed == velocity_halves_.end()) return;
+    const PairHalf& first = pose->liveness <= speed->liveness ? *pose : *speed;
+    const Time now = rosLivenessTime(toCoreTime(ros::Time::now()));
+    const double age = (now - first.liveness).toSec();
+    if (age < 0.0 || age > driver_->controller().getConfig().safety.paired_local_pv_timeout_s) return;
+    const uint64_t stamp_ns = toCoreTime(position->header.stamp).toNSec();
     driver_->ingestPairedLocalPv(
         Eigen::Vector3d(position->pose.position.x, position->pose.position.y,
                         position->pose.position.z),
         Eigen::Vector3d(velocity->twist.linear.x, velocity->twist.linear.y,
-                        velocity->twist.linear.z));
+                        velocity->twist.linear.z),
+        first.receipt.toSec(), stamp_ns, first.liveness.toSec(), /*require_accepted_pose_match=*/true,
+        now.toSec());
 }
 
-void SensorInputProducer::imuCallback(const sensor_msgs::Imu::ConstPtr& msg) {
+bool SensorInputProducer::imuCallback(const sensor_msgs::Imu::ConstPtr& msg, const Time& receipt,
+                                      const Time& liveness) {
+    if (!msg) return false;
+    if (sensor_data_.requires_calibrated_imu &&
+        (msg->header.stamp.isZero() || msg->orientation_covariance[0] < 0.0 ||
+         msg->linear_acceleration_covariance[0] < 0.0 || msg->angular_velocity_covariance[0] < 0.0))
+        return false;
     if (driver_ && driver_->usesNumericalImu()) {
-        const double now = ros::Time::now().toSec();
+        const double now = receipt.toSec();
         BodyInertialInput input;
         input.orientation = Eigen::Quaterniond(msg->orientation.w, msg->orientation.x,
                                                msg->orientation.y, msg->orientation.z);
@@ -228,18 +302,9 @@ void SensorInputProducer::imuCallback(const sensor_msgs::Imu::ConstPtr& msg) {
         input.specific_force << msg->linear_acceleration.x, msg->linear_acceleration.y,
             msg->linear_acceleration.z;
         input.stamp_sec = msg->header.stamp.isZero() ? now : msg->header.stamp.toSec();
-        driver_->ingestBodyImu(input, now);
+        return driver_->ingestBodyImu(input, now, liveness.toSec());
     }
-}
-
-void SensorInputProducer::targetAttitudeCallback(const mavros_msgs::AttitudeTarget::ConstPtr& msg) {
-    if (!driver_ || !msg)
-        return;
-    const double now = ros::Time::now().toSec();
-    const bool ignored = (msg->type_mask & mavros_msgs::AttitudeTarget::IGNORE_THRUST) != 0;
-    driver_->ingestThrust(msg->thrust, ignored,
-                          msg->header.stamp.isZero() ? now : msg->header.stamp.toSec(), now);
-    if (on_input_) on_input_();
+    return true;
 }
 
 void SensorInputProducer::stateEstimateCallback(
@@ -279,7 +344,6 @@ void SensorInputProducer::stateCallback(const mavros_msgs::State::ConstPtr& msg)
         on_state_message_();
     }
 
-    sensor_data_.fcu_connected = msg->connected;
     sensor_data_.fcu_armed = msg->armed;
     sensor_data_.fcu_guided = msg->guided;
     sensor_data_.fcu_manual_input = msg->manual_input;
@@ -291,23 +355,30 @@ void SensorInputProducer::batteryCallback(const sensor_msgs::BatteryState::Const
     sensor_data_.battery_percentage = msg->percentage;
 }
 
-void SensorInputProducer::vrpnPoseCallback(const geometry_msgs::PoseStamped::ConstPtr& msg) {
+void SensorInputProducer::vrpnPoseCallback(const geometry_msgs::PoseStamped::ConstPtr& msg,
+        const SensorReceiptQueue::Receipt& times) {
     if (!msg) return;
-    const Time receipt = toCoreTime(ros::Time::now());
+    const auto& [receipt, liveness] = times;
+    const double rx_s = receipt.toSec();
     const auto ingress = ingestVrpnPoseSample(
-        sensor_data_, msg->header.stamp.sec, msg->header.stamp.nsec, receipt.toSec(),
+        sensor_data_, msg->header.stamp.sec, msg->header.stamp.nsec, rx_s,
         msg->pose.position.x, msg->pose.position.y, msg->pose.position.z, msg->pose.orientation.x,
-        msg->pose.orientation.y, msg->pose.orientation.z, msg->pose.orientation.w);
+        msg->pose.orientation.y, msg->pose.orientation.z, msg->pose.orientation.w, liveness.toSec());
     if (ingress == PoseIngressResult::RejectedInvalid) {
         ROS_WARN_THROTTLE(
             1.0, "[SensorInputProducer] Rejected invalid vrpn_pose SE(3) pose (count=%llu)",
             static_cast<unsigned long long>(sensor_data_.vrpn_pose_invalid_count));
         return;
     }
-    if (ingress == PoseIngressResult::AcceptedNonFreshStamp) {
+    if (!isPoseIngressAccepted(ingress)) {
         return;
     }
-    statistics_.observe(SensorStream::Pose, receipt);
+    if (ingress == PoseIngressResult::AcceptedClockReset) {
+        ROS_WARN_THROTTLE(
+            1.0, "[SensorInputProducer] Accepted vrpn_pose clock reset (count=%llu)",
+            static_cast<unsigned long long>(sensor_data_.vrpn_clock_reset_count));
+    }
+    statistics_.observe(SensorStream::Pose, receipt, liveness);
     vrpn_quality_stats_ = vrpn_quality_detector_.process(sensor_data_.vrpn_x, sensor_data_.vrpn_y,
                                                          sensor_data_.vrpn_z);
     if (vrpn_quality_stats_.frame_is_valid)

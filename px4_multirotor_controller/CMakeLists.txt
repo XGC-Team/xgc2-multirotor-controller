@@ -622,6 +622,7 @@ if(CATKIN_ENABLE_TESTING)
   get_target_property(MULTIROTOR_POSITION_TEST_LIBRARIES ${PROJECT_NAME}_node LINK_LIBRARIES)
   catkin_add_gtest(px4_multirotor_controller_position_distance_runtime_test
     test/position_distance_runtime_test.cpp
+    test/time_step_runtime_test.cpp
     ${MULTIROTOR_POSITION_TEST_SOURCES}
   )
   if(TARGET px4_multirotor_controller_position_distance_runtime_test)
@@ -674,6 +675,7 @@ if(CATKIN_ENABLE_TESTING)
   add_rostest_gtest(px4_multirotor_controller_smc_custom1_test
     test/smc_custom1.test
     test/smc_custom1_runtime_test.cpp
+    src/input/trajectory_input_producer.cpp
     src/output/control_output_consumer.cpp
   )
   if(TARGET px4_multirotor_controller_smc_custom1_test)
@@ -770,6 +772,7 @@ if(CATKIN_ENABLE_TESTING)
     test/controller_transport_parity.test
     test/controller_transport_parity.cpp
     src/input/sensor_input_producer.cpp
+    src/output/px4_service_output_consumer.cpp
     src/output/controller_output_worker.cpp
     src/output/control_output_consumer.cpp
     src/output/debug_output_consumer.cpp

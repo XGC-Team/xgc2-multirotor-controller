@@ -36,6 +36,9 @@ inline ControllerConfig readConfig(module_support::JsonConfig& json,
     if (config.hover_thrust.source != HoverThrustSource::EXTERNAL) {
         throw std::invalid_argument("module imu.v1 cannot supply internal hover thrust inputs");
     }
+    if (config.pose_source == "physical") {
+        throw std::invalid_argument("physical pose_source requires a numerical IMU input unavailable on module imu.v1");
+    }
     return config;
 }
 

@@ -50,7 +50,7 @@ bool Px4ServiceOutputConsumer::handle(const FlightEffect& effect) {
             }
             return true;
         }
-        worker_.post(OutputArm{arm->arm, &arming_client_, std::move(trace)});
+        worker_.post(OutputArm{arm->arm, &arming_client_, std::move(trace), arm->authorization});
         return true;
     }
     if (const auto* mode = std::get_if<FlightModeRequest>(&effect)) {

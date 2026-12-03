@@ -1,0 +1,111 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <variant>
+
+#include "px4_multirotor_controller/drone_controller.h"
+#include "px4_multirotor_controller/uav/state_machine/hover_state.h"
+#include "px4_multirotor_controller/uav/state_machine/landing_state.h"
+
+namespace px4_multirotor_controller {
+namespace {
+
+// A physical receiver can step independently of both the FCU and its local monotonic clock.
+struct PhysicalTurn {
+    SensorData sensor;
+    DroneController controller{sensor};
+
+    PhysicalTurn() {
+        sensor.local_pos_stats.is_active = sensor.local_velocity_stats.is_active = true;
+        sensor.fcu_connected = sensor.fcu_armed = sensor.state_stats.is_active = true;
+        sensor.local_qw = 1.0;
+        ControllerConfig config;
+        config.tracking_backend = TrackingBackend::PX4_LOCAL;
+        config.enable_yaw_control = true;
+        config.yaw_smoother.publish_yaw_rate = true;
+        controller.setConfig(config);
+    }
+
+    void turn(double elapsed, double wall_step, bool new_pose = true) {
+        sensor.current_monotonic_s = 20.0 + elapsed;
+        sensor.local_pos_stats.is_new = new_pose;
+        if (new_pose) {
+            ++sensor.local_pose_seq;
+            // Receive the sample just before the host clock change on this turn.
+            sensor.last_valid_local_rx_s = 100.0 + elapsed;
+            sensor.last_valid_local_rx_monotonic_s = 20.0 + elapsed;
+        }
+        controller.update(100.0 + elapsed + wall_step);
+    }
+};
+
+TEST(PhysicalClockSteps, HoverEntersCustom1ImmediatelyWithoutDwellAcrossWallSteps) {
+    for (const double step : {-1.0, 1.0}) {
+        SCOPED_TRACE(step);
+        PhysicalTurn f;
+        f.sensor.local_z = 1.0;
+        f.sensor.local_vz = 0.4;
+        f.turn(0.0, 0.0);
+        HoverState hover(f.controller);
+        hover.onEnter();
+        f.turn(0.01, step);
+        hover.onEvent(FlightCommand::Track);
+        EXPECT_TRUE(f.controller.custom1Requested());
+        // A vertical speed blip or wall-clock step during Hover never cancels a latched Track.
+        f.turn(0.05, step);
+        hover.onTick();
+        EXPECT_TRUE(f.controller.custom1Requested());
+    }
+}
+
+TEST(PhysicalClockSteps, ActiveYawSlewAdvancesOnPhysicalTimeThroughBothWallSteps) {
+    for (const double step : {-4.0, 4.0}) {
+        SCOPED_TRACE(step);
+        PhysicalTurn f;
+        Setpoint sp;
+        f.turn(0.0, 0.0);
+        f.controller.trackAndApplyYaw(sp, 1.5, f.controller.getCurrentTime(), true);
+        f.turn(0.08, 0.0);
+        f.controller.trackAndApplyYaw(sp, 1.5, f.controller.getCurrentTime(), false);
+        const double yaw = f.controller.yawSmoother().unwrappedAngle();
+        const double rate = sp.yaw_rate;
+        ASSERT_GT(rate, 0.0);
+        // Receipt predates the step. It is 10 ms old in the physical domain.
+        f.turn(0.09, step, false);
+        f.controller.trackAndApplyYaw(sp, 1.5, f.controller.getCurrentTime(), false);
+        EXPECT_EQ(sp.type_mask & (kIgnoreYawBit | kIgnoreYawRateBit), 0u);
+        EXPECT_GT(f.controller.yawSmoother().unwrappedAngle(), yaw);
+        EXPECT_GT(sp.yaw_rate, rate);
+        EXPECT_NEAR(f.controller.yawSmoother().lastTime(), 20.09, 1e-9);
+    }
+}
+
+TEST(PhysicalClockSteps, LowAltitudeDescentAndTouchdownSurviveBothWallSteps) {
+    for (const double step : {-4.0, 4.0}) {
+        SCOPED_TRACE(step);
+        PhysicalTurn f;
+        f.sensor.local_z = 0.05;
+        f.turn(0.0, 0.0);
+        LandingState landing(f.controller);
+        landing.onEnter();
+        const double low_descent = f.controller.getSetpoint().vz;
+        EXPECT_DOUBLE_EQ(low_descent, -0.9);
+        for (int i = 1; i <= 5; ++i) {
+            f.turn(i * 0.05, i >= 3 ? step : 0.0);
+            landing.onTick();
+            EXPECT_DOUBLE_EQ(f.controller.getSetpoint().vz, low_descent);
+            const auto& effects = f.controller.flightEffects();
+            EXPECT_TRUE(std::any_of(effects.begin(), effects.end(), [](const FlightEffect& e) {
+                return std::holds_alternative<FlightSetpoint>(e);
+            }));
+            const auto disarms = std::count_if(effects.begin(), effects.end(), [](const FlightEffect& e) {
+                const auto* arm = std::get_if<FlightArmRequest>(&e);
+                return arm && !arm->arm && arm->source == ArmIntentSource::LandingTouchdown;
+            });
+            EXPECT_EQ(disarms, i == 5 ? 1 : 0);
+        }
+    }
+}
+}  // namespace
+}  // namespace px4_multirotor_controller

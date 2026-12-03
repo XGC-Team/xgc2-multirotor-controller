@@ -8,6 +8,8 @@
 // The scenario: the sensors speak twice, then fall silent. After 2.5 s without messages they time
 // out and the controller leaves Ready (SAFE_TIMEOUT_STATE), on both paths at the same tick.
 
+#include "ground_input_fixture.h"
+
 #include <geometry_msgs/PoseStamped.h>
 #include <geometry_msgs/TwistStamped.h>
 #include <gtest/gtest.h>
@@ -33,6 +35,7 @@
 #include "px4_multirotor_controller/input/sensor_input_producer.h"
 #include "px4_multirotor_controller/output/control_output_consumer.h"
 #include "px4_multirotor_controller/output/debug_output_consumer.h"
+#include "px4_multirotor_controller/output/px4_service_output_consumer.h"
 #include "replay/ros_payload_mapping.h"
 
 using namespace px4_multirotor_controller;
@@ -146,9 +149,13 @@ TEST(ControllerTransports, SameMessagesGiveTheSameStateStampHeartbeatAndStop) {
     };
     tick(100.0, true);
     tick(100.02, true);
-    tick(101.0, false);
+    EXPECT_EQ(host.lastReportDetail(), "Ready");
+    tick(101.0, false);  // Ground admission follows pose_stale_timeout_s (2.0 s).
+    EXPECT_EQ(host.lastReportDetail(), "Ready");
     tick(102.0, false);
     EXPECT_EQ(host.lastReportDetail(), "Ready");
+    tick(102.1, false);
+    EXPECT_EQ(host.lastReportDetail(), "SelfCheck");
     tick(102.6, false);
     EXPECT_EQ(host.lastReportDetail(), "SelfCheck");
     tick(103.0, false);
@@ -189,6 +196,7 @@ TEST(ControllerTransports, EachDeliveredImuIsConsumedOnceEvenInOneCallbackBatch)
     while (!imu.getNumSubscribers() && ros::WallTime::now() < connect_deadline)
         queue.callAvailable(ros::WallDuration(0.01));
     ASSERT_EQ(imu.getNumSubscribers(), 1U);
+    driver.controller().getSetpoint().type_mask = kDefaultPvaLocalTypeMask;
     driver.controller().getSetpoint().ax = 2.0;
     sensor_msgs::Imu message;
     message.orientation.w = 1.0;
@@ -296,7 +304,9 @@ TEST(ControllerTransports, ConcreteWorkerPreservesQueuedOrderAndDoesNotBlockSetp
 
     worker.start();
     auto entered = arm_entered.get_future();
-    worker.post(OutputArm{true, &arm_client});
+    auto epoch = std::make_shared<GroundArmEpoch>();
+    worker.post(OutputArm{true, &arm_client, {},
+        {epoch, 1, GroundArmAuthorization::Clock::now() + std::chrono::seconds(3)}});
     ASSERT_EQ(entered.wait_for(std::chrono::seconds(3)), std::future_status::ready);
     std_msgs::UInt32MultiArray first, second;
     first.data = {11};
@@ -328,6 +338,97 @@ TEST(ControllerTransports, ConcreteWorkerPreservesQueuedOrderAndDoesNotBlockSetp
     service_spinner.stop();
 }
 
+TEST(ControllerTransports, QueuedPositiveArmIsRevokedBeforeServiceDispatchAndDisarmSurvives) {
+    ros::NodeHandle nh("revoked_ground_arm");
+    ros::CallbackQueue queue;
+    ros::NodeHandle service_nh(nh);
+    service_nh.setCallbackQueue(&queue);
+    std::promise<void> entered, release;
+    auto unblock = release.get_future().share();
+    std::atomic<unsigned> armed{0}, disarmed{0};
+    boost::function<bool(mavros_msgs::SetMode::Request&, mavros_msgs::SetMode::Response&)> mode =
+        [&](auto&, auto& response) {
+            entered.set_value();
+            unblock.wait_for(std::chrono::seconds(4));
+            response.mode_sent = true;
+            return true;
+        };
+    boost::function<bool(mavros_msgs::CommandLong::Request&, mavros_msgs::CommandLong::Response&)> arm =
+        [&](auto& request, auto& response) {
+            if (request.param1 == 1.0) ++armed;
+            else ++disarmed;
+            response.success = true;
+            return true;
+        };
+    auto mode_service = service_nh.advertiseService("mavros/set_mode", mode);
+    auto arm_service = service_nh.advertiseService("mavros/cmd/command", arm);
+    ros::AsyncSpinner spinner(1, &queue);
+    spinner.start();
+    ControllerOutputWorker worker;
+    Px4ServiceOutputConsumer consumer(nh, worker);
+    struct DrainBeforeClientsDestruct {
+        ControllerOutputWorker& worker;
+        std::promise<void>& release;
+        bool released{false};
+        void unblock() { if (!released) { release.set_value(); released = true; } }
+        ~DrainBeforeClientsDestruct() { unblock(); worker.stop(); }
+    } drain{worker, release};
+    consumer.initializeClientsIfNeeded();
+    worker.start();
+    ASSERT_TRUE(consumer.handle(FlightModeRequest{100., "OFFBOARD"}));
+    ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+
+    SensorData data;
+    data.fcu_connected = true;
+    data.local_pos_stats.is_active = data.vrpn_pose_stats.is_active = true;
+    data.local_velocity_stats.is_active = data.imu_stats.is_active = data.state_stats.is_active = true;
+    DroneController controller(data);
+    ControllerConfig config;
+    config.tracking_backend = TrackingBackend::PX4_LOCAL;
+    config.skip_takeoff_init_disarm = true;
+    controller.setConfig(config);
+    int tick = 0;
+    const auto step = [&](double local_x = 0.0) {
+        const Time t(100.0 + 0.01 * tick++);
+        ingestLocalPoseSample(data, t.sec, t.nsec, t.toSec(), local_x, 0, 0, 0, 0, 0, 1);
+        ingestVrpnPoseSample(data, t.sec, t.nsec, t.toSec(), 0, 0, 0, 0, 0, 0, 1);
+        data.local_pos_stats.is_new = data.vrpn_pose_stats.is_new = data.state_stats.is_new = true;
+        test::receiveGroundBackendInputs(data, t.toSec());
+        controller.update(t.toSec());
+    };
+    step();
+    ASSERT_EQ(controller.flightState(), FlightState::Ready);
+    controller.postCommand(FlightCommand::Takeoff, 100.0);
+    step();
+    step();
+    data.fcu_mode = "OFFBOARD";
+    step();
+    ASSERT_EQ(controller.flightState(), FlightState::TakeoffArmRequest);
+    std::optional<FlightArmRequest> queued;
+    for (int i = 0; i < 305 && !queued; ++i) {
+        step();
+        for (const auto& effect : controller.flightEffects())
+            if (auto* request = std::get_if<FlightArmRequest>(&effect); request && request->arm)
+                queued = *request;
+    }
+    ASSERT_TRUE(queued && queued->authorization.valid());
+    ASSERT_TRUE(consumer.handle(*queued));
+    step();
+    EXPECT_TRUE(queued->authorization.valid());  // Healthy sensor traffic keeps queued ARM valid.
+    for (int i = 1; i <= 40; ++i) step(i * 0.02);
+    ASSERT_EQ(controller.flightState(), FlightState::SelfCheck);
+    EXPECT_FALSE(queued->authorization.valid());
+    EXPECT_EQ(armed.load(), 0u);
+    ASSERT_TRUE(consumer.handle(FlightArmRequest{104., false}));
+    drain.unblock();
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!disarmed && std::chrono::steady_clock::now() < end)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    worker.stop();
+    EXPECT_EQ(disarmed.load(), 1u);
+    EXPECT_EQ(armed.load(), 0u);
+}
+
 TEST(ControllerTransports, RosLocalPvUsesActualExactTimePairs) {
     ros::CallbackQueue queue;
     ros::NodeHandle nh("controller_exact_pair");
@@ -345,14 +446,16 @@ TEST(ControllerTransports, RosLocalPvUsesActualExactTimePairs) {
     auto local = nh.advertise<geometry_msgs::PoseStamped>("mavros/local_position/pose", 20);
     auto velocity = nh.advertise<geometry_msgs::TwistStamped>(
         "mavros/local_position/velocity_local", 20);
+    auto fcu = nh.advertise<mavros_msgs::State>("mavros/state", 20);
     const auto connected = ros::WallTime::now() + ros::WallDuration(3.0);
-    while ((!local.getNumSubscribers() || !velocity.getNumSubscribers()) &&
+    while ((!local.getNumSubscribers() || !velocity.getNumSubscribers() || !fcu.getNumSubscribers()) &&
            ros::WallTime::now() < connected) {
         queue.callAvailable();
         ros::WallDuration(0.002).sleep();
     }
     ASSERT_EQ(local.getNumSubscribers(), 1U);
     ASSERT_EQ(velocity.getNumSubscribers(), 1U);
+    ASSERT_EQ(fcu.getNumSubscribers(), 1U);
     RecordProperty("pose_publisher_connections", std::to_string(local.getNumSubscribers()));
     RecordProperty("velocity_publisher_connections", std::to_string(velocity.getNumSubscribers()));
 
@@ -381,6 +484,10 @@ TEST(ControllerTransports, RosLocalPvUsesActualExactTimePairs) {
     speed.header.stamp = ros::Time(100, 21);
     speed.twist.linear.x = 9.0;
     ros::Time::setNow(ros::Time(201, 0));
+    mavros_msgs::State heartbeat;
+    heartbeat.connected = true;
+    fcu.publish(heartbeat);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
     local.publish(position);
     EXPECT_EQ(callbacksForOneMessage(), 1U);
     velocity.publish(speed);
@@ -398,6 +505,7 @@ TEST(ControllerTransports, RosLocalPvUsesActualExactTimePairs) {
     ASSERT_TRUE(data.paired_local_pv);
     EXPECT_DOUBLE_EQ(data.paired_local_pv->position.x(), 3.0);
     EXPECT_DOUBLE_EQ(data.paired_local_pv->velocity.x(), 5.0);
+    EXPECT_DOUBLE_EQ(data.paired_local_pv->pair_receipt_monotonic_s, 201.0);
     EXPECT_DOUBLE_EQ(data.local_vx, 5.0);
 
     ros::Time::setNow(ros::Time(201, 40000000));
@@ -412,6 +520,124 @@ TEST(ControllerTransports, RosLocalPvUsesActualExactTimePairs) {
     driver.statistics().advance(Time(201.2));
     EXPECT_NEAR(data.local_pos_stats.frequency_hz, 25.0, 1e-6);
     EXPECT_NEAR(data.local_velocity_stats.frequency_hz, 50.0, 1e-6);
+
+    // Stalled velocity completion cannot grant a fresh lifetime to an expired pose.
+    ros::Time::setNow(ros::Time(201.21));
+    speed.header.stamp = position.header.stamp;
+    velocity.publish(speed);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
+    ASSERT_TRUE(data.paired_local_pv);
+    EXPECT_DOUBLE_EQ(data.paired_local_pv->pair_receipt_monotonic_s, 201.0);
+
+    // Conversely, an old velocity buffered before a disconnect must never pair with
+    // a fresh pose received after reconnect, even inside the TTL with an equal stamp.
+    speed.header.stamp = ros::Time(100, 23);
+    velocity.publish(speed);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
+    heartbeat.connected = false;
+    fcu.publish(heartbeat);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
+    EXPECT_TRUE(data.state_stats.is_active);
+    EXPECT_DOUBLE_EQ(data.state_stats.last_message_time.toSec(), 201.21);
+    ASSERT_TRUE(data.last_fcu_connected_rx_monotonic_s);
+    EXPECT_DOUBLE_EQ(*data.last_fcu_connected_rx_monotonic_s, 201.0);
+    EXPECT_FALSE(data.paired_local_pv);
+    heartbeat.connected = true;
+    fcu.publish(heartbeat);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
+    position.header.stamp = speed.header.stamp;
+    local.publish(position);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
+    EXPECT_FALSE(data.paired_local_pv);
+
+    position.header.stamp = ros::Time(100, 24);
+    speed.header.stamp = position.header.stamp;
+    position.header.frame_id = "map";
+    speed.header.frame_id = "base_link";
+    local.publish(position);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
+    velocity.publish(speed);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
+    EXPECT_FALSE(data.paired_local_pv);
+
+    position.header.stamp = ros::Time(100, 25);
+    speed.header.stamp = position.header.stamp;
+    speed.header.frame_id = "/map";
+    local.publish(position);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
+    velocity.publish(speed);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
+    ASSERT_TRUE(data.paired_local_pv);
+    EXPECT_EQ(data.paired_local_pv->clock_generation, data.local_pv_generation);
+    driver.stop();
+}
+
+TEST(ControllerTransports, ExactTimeRejectsDelayedFirstVelocityFromRetiredEpoch) {
+    ros::CallbackQueue queue;
+    ros::NodeHandle nh("controller_pair_epoch");
+    nh.setCallbackQueue(&queue);
+    SensorData data;
+    ControllerDriver driver(data);
+    ControllerConfig config;
+    config.tracking_backend = TrackingBackend::PVA_PD;
+    driver.controller().setConfig(config);
+    driver.start(Time(201.0));
+    ros1_utils::PositionQualityStats quality;
+    SensorInputProducer producer(nh, data, quality, driver.statistics(), 20, [] {}, &driver);
+    producer.start();
+    auto pose_pub = nh.advertise<geometry_msgs::PoseStamped>("mavros/local_position/pose", 20);
+    auto velocity_pub = nh.advertise<geometry_msgs::TwistStamped>("mavros/local_position/velocity_local", 20);
+    auto fcu_pub = nh.advertise<mavros_msgs::State>("mavros/state", 20);
+    const auto end = ros::WallTime::now() + ros::WallDuration(3);
+    while (!(pose_pub.getNumSubscribers() && velocity_pub.getNumSubscribers() &&
+             fcu_pub.getNumSubscribers()) && ros::WallTime::now() < end) {
+        queue.callAvailable(ros::WallDuration(0.005));
+    }
+    ASSERT_TRUE(pose_pub.getNumSubscribers() && velocity_pub.getNumSubscribers() && fcu_pub.getNumSubscribers());
+    ros::Time arrival(201, 0);
+    auto deliver = [&](ros::Publisher& pub, const auto& message) {
+        arrival += ros::Duration(0, 10000000);
+        ros::Time::setNow(arrival);
+        pub.publish(message);
+        ASSERT_EQ(queue.callOne(ros::WallDuration(2)), ros::CallbackQueue::Called);
+    };
+    auto pose = [&](unsigned ms) {
+        geometry_msgs::PoseStamped p;
+        p.header.stamp = ros::Time(100, ms * 1000000u);
+        p.header.frame_id = "map";
+        p.pose.orientation.w = 1;
+        p.pose.position.z = 1;
+        deliver(pose_pub, p);
+    };
+    auto velocity = [&](unsigned ms, double vx) {
+        geometry_msgs::TwistStamped v;
+        v.header.stamp = ros::Time(100, ms * 1000000u);
+        v.twist.linear.x = vx;  // Empty velocity frame uses the local topic convention.
+        deliver(velocity_pub, v);
+    };
+    mavros_msgs::State state;
+    state.connected = true;
+    deliver(fcu_pub, state);
+    pose(60); velocity(60, 1); pose(80);
+    ASSERT_TRUE(data.paired_local_pv);
+    pose(0); pose(10); pose(20);
+    ASSERT_EQ(data.local_clock_reset_count, 1u);
+    ASSERT_FALSE(data.paired_local_pv);
+    pose(70);
+    velocity(70, 7);  // First delivery, still advancing in the old velocity epoch.
+    EXPECT_FALSE(data.paired_local_pv);
+    velocity(70, 0);  // An equal header alone cannot resolve which epoch owns it.
+    EXPECT_FALSE(data.paired_local_pv);
+
+    // The missing velocity reset can safely recover beyond the ambiguous range.
+    pose(210);
+    const double older_half = arrival.toSec();
+    velocity(210, 0);
+    ASSERT_TRUE(data.paired_local_pv);
+    EXPECT_DOUBLE_EQ(data.paired_local_pv->velocity.x(), 0);
+    EXPECT_DOUBLE_EQ(data.paired_local_pv->pair_receipt_monotonic_s, older_half);
+    EXPECT_DOUBLE_EQ(data.paired_local_pv->rx_s, older_half);
+    EXPECT_EQ(data.paired_local_pv->clock_generation, data.local_pv_generation);
     driver.stop();
 }
 
@@ -463,6 +689,7 @@ TEST(ControllerTransports, RosDiagnosticsKeepDistinctFactsWithoutEmptyTurns) {
         ASSERT_EQ(received.size(), count);
     };
 
+    test::receiveGroundBackendInputs(data, 100.0);
     controller.update(100.0);  // The real SelfCheck -> Ready guard.
     publishEffects();
     ASSERT_NO_FATAL_FAILURE(waitForCount(1));
@@ -499,10 +726,10 @@ TEST(ControllerTransports, RosDiagnosticsKeepDistinctFactsWithoutEmptyTurns) {
     worker.stop();
 }
 
-TEST(ControllerTransports, VisionPoseNoFallbackAndSingleCanonicalInvalidLandsImmediately) {
-    ros::Time::setNow(ros::Time(200.0));
+TEST(ControllerTransports, VisionPoseNoFallbackAndSingleCanonicalInvalidIsQuarantined) {
     ros::CallbackQueue queue;
     ros::NodeHandle nh("vision_pose_invalid_e2e");
+    ros::Time::setNow(ros::Time(200.0));
     nh.setCallbackQueue(&queue);
 
     SensorData data;
@@ -629,12 +856,11 @@ TEST(ControllerTransports, VisionPoseNoFallbackAndSingleCanonicalInvalidLandsImm
     EXPECT_DOUBLE_EQ(data.vrpn_qw, 1.0);
 
     driver.update(Time(200.10));
-    EXPECT_EQ(driver.controller().flightState(), FlightState::Landing);
-    EXPECT_EQ(driver.controller().getLastSafetyTrigger().event_id,
-              event_type::SAFE_VRPN_POSE_INVALID);
+    EXPECT_NE(driver.controller().flightState(), FlightState::Landing);
+    EXPECT_FALSE(driver.controller().getLastSafetyTrigger().triggered);
 
     // Also prove an invalid (qNaN) -> valid 2-frame burst coalesced before ONE turn
-    // still triggers immediate Landing via the real ROS producer + pose_source=physical.
+    // also stays in the active state via the real ROS producer + pose_source=physical.
     driver.stop();
     SensorData burst_data;
     ControllerDriver burst_driver(burst_data);
@@ -705,10 +931,230 @@ TEST(ControllerTransports, VisionPoseNoFallbackAndSingleCanonicalInvalidLandsImm
     ASSERT_EQ(burst_data.vrpn_pose_invalid_count, 1U);
     ASSERT_FALSE(burst_data.vrpn_pose_invalid);
     burst_driver.update(Time(300.11));
-    EXPECT_EQ(burst_driver.controller().flightState(), FlightState::Landing);
-    EXPECT_EQ(burst_driver.controller().getLastSafetyTrigger().event_id,
-              event_type::SAFE_VRPN_POSE_INVALID);
+    EXPECT_NE(burst_driver.controller().flightState(), FlightState::Landing);
+    EXPECT_FALSE(burst_driver.controller().getLastSafetyTrigger().triggered);
     burst_driver.stop();
+}
+
+TEST(ControllerTransports, RegB_HighRateHealthySensorTrafficNeverDropsQueuedArm) {
+    ros::CallbackQueue sensor_queue;
+    ros::NodeHandle sensor_nh("reg_b_arm_traffic");
+    sensor_nh.setCallbackQueue(&sensor_queue);
+
+    ros::CallbackQueue service_queue;
+    ros::NodeHandle service_nh("reg_b_arm_traffic_srv");
+    service_nh.setCallbackQueue(&service_queue);
+
+    std::atomic<unsigned> armed_calls{0};
+    std::atomic<bool> block_mode{false};
+    std::promise<void> mode_entered;
+    std::promise<void> mode_release;
+    auto unblock_mode = mode_release.get_future().share();
+    boost::function<bool(mavros_msgs::CommandLong::Request&, mavros_msgs::CommandLong::Response&)>
+        arm_cb = [&](auto& req, auto& resp) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            if (req.command == 400 && req.param1 == 1.0) ++armed_calls;
+            resp.success = true;
+            return true;
+        };
+    boost::function<bool(mavros_msgs::SetMode::Request&, mavros_msgs::SetMode::Response&)>
+        mode_cb = [&](auto&, auto& resp) {
+            if (block_mode.load()) {
+                mode_entered.set_value();
+                unblock_mode.wait_for(std::chrono::seconds(4));
+            }
+            resp.mode_sent = true;
+            return true;
+        };
+    auto arm_srv = service_nh.advertiseService("mavros/cmd/command", arm_cb);
+    auto mode_srv = service_nh.advertiseService("mavros/set_mode", mode_cb);
+    ros::AsyncSpinner service_spinner(1, &service_queue);
+    service_spinner.start();
+
+    SensorData data;
+    ControllerDriver driver(data);
+    ControllerConfig cfg;
+    cfg.pose_source = "simulation";
+    cfg.tracking_backend = TrackingBackend::PVA_SMC;
+    cfg.feedback_source = FeedbackSource::MAVROS_LOCAL;
+    cfg.skip_takeoff_init_disarm = true;
+    driver.controller().setConfig(cfg);
+    ros::Time::setNow(ros::Time(400.0));
+    driver.start(Time(400.0));
+
+    std::atomic<unsigned> sensor_callbacks{0};
+    ros1_utils::PositionQualityStats quality;
+    SensorInputProducer producer(sensor_nh, data, quality, driver.statistics(), 64, [] {}, &driver,
+                                 [&] { ++sensor_callbacks; });
+    producer.start();
+
+    auto local_pub = sensor_nh.advertise<geometry_msgs::PoseStamped>("mavros/local_position/pose", 64);
+    auto vel_pub = sensor_nh.advertise<geometry_msgs::TwistStamped>("mavros/local_position/velocity_local", 64);
+    auto imu_pub = sensor_nh.advertise<sensor_msgs::Imu>("mavros/imu/data", 64);
+    auto vrpn_pub = sensor_nh.advertise<geometry_msgs::PoseStamped>("pose", 64);
+    auto state_pub = sensor_nh.advertise<mavros_msgs::State>("mavros/state", 64);
+
+    const auto conn_deadline = ros::WallTime::now() + ros::WallDuration(3.0);
+    while ((!local_pub.getNumSubscribers() || !vel_pub.getNumSubscribers() ||
+            !imu_pub.getNumSubscribers() || !vrpn_pub.getNumSubscribers() ||
+            !state_pub.getNumSubscribers()) &&
+           ros::WallTime::now() < conn_deadline) {
+        sensor_queue.callAvailable(ros::WallDuration(0.01));
+    }
+    ASSERT_TRUE(local_pub.getNumSubscribers() && vel_pub.getNumSubscribers() &&
+                imu_pub.getNumSubscribers() && vrpn_pub.getNumSubscribers() &&
+                state_pub.getNumSubscribers());
+
+    const auto publish_healthy = [&](double stamp_s, const std::string& mode) {
+        const ros::Time stamp(stamp_s);
+        geometry_msgs::PoseStamped pose;
+        pose.header.stamp = stamp;
+        pose.header.frame_id = "map";
+        pose.pose.position.z = 0.0;
+        pose.pose.orientation.w = 1.0;
+        geometry_msgs::TwistStamped vel;
+        vel.header.stamp = stamp;
+        sensor_msgs::Imu imu;
+        imu.header.stamp = stamp;
+        imu.orientation.w = 1.0;
+        imu.linear_acceleration.z = 9.80665;
+        mavros_msgs::State st;
+        st.header.stamp = stamp;
+        st.connected = true;
+        st.armed = false;
+        st.mode = mode;
+        local_pub.publish(pose);
+        vel_pub.publish(vel);
+        imu_pub.publish(imu);
+        vrpn_pub.publish(pose);
+        state_pub.publish(st);
+    };
+
+    double sim_t = 400.0;
+    const auto pump_step = [&](double dt_s, const std::string& mode) {
+        sim_t += dt_s;
+        ros::Time::setNow(ros::Time(sim_t));
+        const unsigned before = sensor_callbacks.load();
+        publish_healthy(sim_t, mode);
+        const auto rx_deadline = ros::WallTime::now() + ros::WallDuration(2.0);
+        while (sensor_callbacks.load() < before + 5 && ros::WallTime::now() < rx_deadline) {
+            sensor_queue.callAvailable(ros::WallDuration(0.005));
+        }
+        driver.update(Time(sim_t));
+    };
+
+    pump_step(0.02, "ALTCTL");
+    ASSERT_EQ(driver.controller().flightState(), FlightState::Ready);
+    ASSERT_TRUE(driver.controller().postCommand(FlightCommand::Takeoff, sim_t));
+    pump_step(0.02, "ALTCTL");
+    pump_step(0.02, "OFFBOARD");
+    pump_step(0.02, "OFFBOARD");
+    ASSERT_EQ(driver.controller().flightState(), FlightState::TakeoffArmRequest);
+
+    std::optional<FlightArmRequest> arm_req;
+    for (int i = 0; i < 35 && !arm_req; ++i) {
+        pump_step(0.10, "OFFBOARD");
+        for (const auto& effect : driver.controller().flightEffects()) {
+            if (const auto* req = std::get_if<FlightArmRequest>(&effect); req && req->arm) {
+                arm_req = *req;
+            }
+        }
+    }
+    ASSERT_TRUE(arm_req && arm_req->authorization.valid());
+    // Lease must reflect pose_stale_timeout_s (~2.0 s), not the old 200 ms pairing-gap ceiling.
+    const double lease_remaining_s =
+        std::chrono::duration<double>(arm_req->authorization.expires -
+                                      GroundArmAuthorization::Clock::now())
+            .count();
+    EXPECT_GT(lease_remaining_s, 1.0);
+
+    ControllerOutputWorker worker;
+    Px4ServiceOutputConsumer consumer(service_nh, worker);
+    bool released = false;
+    struct Cleanup {
+        ControllerOutputWorker& worker;
+        ros::AsyncSpinner& service_spinner;
+        std::promise<void>& mode_release;
+        bool& released;
+        ~Cleanup() {
+            if (!released) {
+                mode_release.set_value();
+                released = true;
+            }
+            worker.stop();
+            service_spinner.stop();
+        }
+    } cleanup{worker, service_spinner, mode_release, released};
+    consumer.initializeClientsIfNeeded();
+    worker.start();
+
+    // Stress: pump 250 Hz healthy sensor traffic concurrently via SensorInputProducer
+    // while 20 ARM requests traverse the async ControllerOutputWorker queue.
+    std::atomic<bool> stop_traffic{false};
+    ros::AsyncSpinner sensor_spinner(1, &sensor_queue);
+    sensor_spinner.start();
+    struct SensorTrafficGuard {
+        std::atomic<bool>& stop;
+        ros::AsyncSpinner& spinner;
+        std::thread thread;
+        void joinTraffic() {
+            stop.store(true);
+            if (thread.joinable()) thread.join();
+        }
+        ~SensorTrafficGuard() {
+            joinTraffic();
+            spinner.stop();
+        }
+    } traffic{stop_traffic, sensor_spinner, {}};
+    const unsigned callbacks_before = sensor_callbacks.load();
+    traffic.thread = std::thread([&] {
+        double stamp = sim_t;
+        while (!stop_traffic.load()) {
+            stamp += 0.004;
+            publish_healthy(stamp, "OFFBOARD");
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+    });
+
+    constexpr unsigned kDispatchCount = 20;
+    for (unsigned i = 0; i < kDispatchCount; ++i) {
+        ASSERT_TRUE(consumer.handle(*arm_req));
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (armed_calls.load() < kDispatchCount && std::chrono::steady_clock::now() < wait_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    traffic.joinTraffic();
+    EXPECT_GE(sensor_callbacks.load() - callbacks_before, 50u);
+    EXPECT_EQ(armed_calls.load(), kDispatchCount);
+
+    // Safety check: a real FCU OFFBOARD exit on mavros/state still revokes queued ARM
+    // synchronously before service dispatch.
+    block_mode.store(true);
+    ASSERT_TRUE(consumer.handle(FlightModeRequest{sim_t, "OFFBOARD"}));
+    ASSERT_EQ(mode_entered.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    ASSERT_TRUE(consumer.handle(*arm_req));
+    mavros_msgs::State exit_state;
+    exit_state.header.stamp = ros::Time(sim_t + 1.0);
+    exit_state.connected = true;
+    exit_state.armed = false;
+    exit_state.mode = "ALTCTL";
+    const unsigned cb_before_exit = sensor_callbacks.load();
+    state_pub.publish(exit_state);
+    const auto revoke_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((sensor_callbacks.load() == cb_before_exit || arm_req->authorization.valid()) &&
+           std::chrono::steady_clock::now() < revoke_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_FALSE(arm_req->authorization.valid());
+    mode_release.set_value();
+    released = true;
+    worker.stop();
+    sensor_spinner.stop();
+    service_spinner.stop();
+    EXPECT_EQ(armed_calls.load(), kDispatchCount);
+    driver.stop();
 }
 
 int main(int argc, char** argv) {

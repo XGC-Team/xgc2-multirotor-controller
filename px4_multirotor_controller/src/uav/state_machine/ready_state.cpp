@@ -11,6 +11,9 @@ ReadyState::ReadyState(DroneController& controller) : controller_(controller) {}
 
 void ReadyState::onEnter() {
     controller_.logInfo("[ReadyState] Entering Ready State");
+    controller_.clearCustom1Request();
+    controller_.clearHandoffHoverPosition();
+    controller_.resetYawSmoother();
 
     // 请求 disarm，确保系统处于未解锁状态
     // 但如果健康管理判定飞机可能在空中，跳过disarm

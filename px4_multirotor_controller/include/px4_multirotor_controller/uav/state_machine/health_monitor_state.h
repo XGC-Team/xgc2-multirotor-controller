@@ -16,11 +16,19 @@ class DroneController;
 
 class HealthMonitorState final {
    public:
-    // One cached comparison of aligned canonical pose and MAVROS local pose, in metres.
+    // One cached comparison of aligned canonical pose and MAVROS local pose, in metres & rad.
     struct PositionDistance {
         double metres{std::numeric_limits<double>::quiet_NaN()};
+        double yaw_error_rad{std::numeric_limits<double>::quiet_NaN()};
+        double evaluated_at_s{std::numeric_limits<double>::quiet_NaN()};
+        std::optional<double> oldest_receipt_monotonic_s;
+        double oldest_receipt_s{std::numeric_limits<double>::quiet_NaN()};
         bool available{false};
+        bool headings_observable{false};
+        uint64_t optical_seq{0}, local_bracket_end_seq{0};
+        uint64_t local_target_ns{0};
         bool exceeded{false};
+        bool yaw_exceeded{false};
     };
     struct SafetyTriggerEvidence {
         bool triggered{false};
@@ -32,7 +40,6 @@ class HealthMonitorState final {
         double dt_s{0.0};
         double timestamp_s{0.0};
     };
-    static constexpr double kPositionDistanceLimitMetres = 0.5;
 
     explicit HealthMonitorState(DroneController& controller);
 
@@ -43,14 +50,15 @@ class HealthMonitorState final {
         return last_safety_trigger_;
     }
     bool isPoseTimedOut() const;
+    bool isFcuStateTimedOut() const;
+    bool isPairedLocalPvFresh() const;
+    bool isAlignedPoseConsistentAndFresh() const;
+    std::optional<double> groundAdmissionRemaining() const;
     bool isLocalPositionFaulted() const;
+    bool isCalibratedImuFresh() const;
     void resetSafetyLatches();
-    uint64_t mocapStampAnomalyCount() const {
-        return vrpn_tracker_.stamp_anomaly_count;
-    }
-    uint64_t localStampAnomalyCount() const {
-        return local_tracker_.stamp_anomaly_count;
-    }
+    uint64_t mocapStampAnomalyCount() const;
+    uint64_t localStampAnomalyCount() const;
 
     void onTick();
     void onFreshImu(std::vector<FlightSignal>& signals);
@@ -77,10 +85,7 @@ class HealthMonitorState final {
         bool local_pose_timed_out{false};
         bool vrpn_pose_timed_out{false};
         bool local_pose_faulted{false};
-        bool was_vrpn_pose_invalid{false};
-        bool was_local_pose_invalid{false};
-        uint64_t last_seen_vrpn_invalid_count{0};
-        uint64_t last_seen_local_invalid_count{0};
+        uint64_t last_seen_fcu_disconnect_count{0};
 
         bool geofence_violated{false};
         bool mocap_gross_bounds_violated{false};
@@ -98,8 +103,7 @@ class HealthMonitorState final {
     bool evaluatePoseSampleSafety(const SensorData::PoseSample& sample,
                                   PoseStreamTracker& tracker, bool& gross_violated_latch,
                                   FlightSignal gross_signal, const char* gross_reason,
-                                  FlightSignal jump_signal, const char* pos_jump_reason,
-                                  const char* att_jump_reason, bool clear_pairing_on_reset,
+                                  bool clear_pairing_on_reset,
                                   bool mark_local_fault);
 
     DroneController& controller_;
@@ -114,6 +118,10 @@ class HealthMonitorState final {
     std::deque<PendingVrpnSample> pending_vrpn_;
     PoseStreamTracker vrpn_tracker_;
     PoseStreamTracker local_tracker_;
+    int aligned_error_streak_{0};
+    double aligned_error_last_s_{-1.0};
+    std::optional<double> aligned_breach_since_s_;
+    std::optional<double> acceleration_xy_since_s_, acceleration_z_since_s_, previous_imu_s_;
 };
 
 }  // namespace px4_multirotor_controller

@@ -29,10 +29,16 @@ inline Setpoint pvaSmcSetpoint(const Setpoint& reference, const SensorData::Loca
     output.ax += feedback.x();
     output.ay += feedback.y();
     output.az += feedback.z();
-    output.coordinate_frame = 1;
+    // Preserve validated coordinate_frame (do not silently stamp frame 1 onto non-world inputs).
+    output.coordinate_frame = reference.coordinate_frame;
     output.type_mask = kDefaultPvaLocalTypeMask;
-    if (config.enable_yaw_control)
+    if (config.enable_yaw_control && (reference.type_mask & kIgnoreYawBit) == 0U) {
         output.type_mask &= static_cast<uint16_t>(~kIgnoreYawBit);
+        if (config.yaw_smoother.publish_yaw_rate &&
+            (reference.type_mask & kIgnoreYawRateBit) == 0U) {
+            output.type_mask &= static_cast<uint16_t>(~kIgnoreYawRateBit);
+        }
+    }
     return output;
 }
 
@@ -46,10 +52,15 @@ inline Setpoint pvaPdSetpoint(const Setpoint& reference, const SensorData::Local
     output.ax += feedback.x();
     output.ay += feedback.y();
     output.az += feedback.z();
-    output.coordinate_frame = 1;
+    output.coordinate_frame = reference.coordinate_frame;
     output.type_mask = kDefaultPvaLocalTypeMask;
-    if (config.enable_yaw_control)
+    if (config.enable_yaw_control && (reference.type_mask & kIgnoreYawBit) == 0U) {
         output.type_mask &= static_cast<uint16_t>(~kIgnoreYawBit);
+        if (config.yaw_smoother.publish_yaw_rate &&
+            (reference.type_mask & kIgnoreYawRateBit) == 0U) {
+            output.type_mask &= static_cast<uint16_t>(~kIgnoreYawRateBit);
+        }
+    }
     return output;
 }
 

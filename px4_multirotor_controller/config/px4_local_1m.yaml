@@ -1,7 +1,7 @@
 # PX4 local-setpoint profile with the 1 m takeoff used by SCE1/mixed control.
 # Launch adds the required private world_boundary_json string on top of this file.
-acc_saturation_xy: 1000.0
-acc_saturation_z: 1000.0
+acc_saturation_xy: 4.0
+acc_saturation_z: 3.0
 debug_print: false
 dfbc:
   acceleration_correction_enabled: true
@@ -76,7 +76,8 @@ position_jump_threshold: 100.0
 require_control_velocity_bounds: false
 pose_source: simulation  # physical binds mavros/vision_pose/pose + 0.05s; simulation binds pose + 0.0s
 safety:
-  max_aligned_position_error_m: 0.5
+  max_aligned_position_error_m: 0.7
+  max_aligned_yaw_error_deg: 20.0
   mocap_gross_bounds:
     x_max: 100.0
     x_min: -100.0

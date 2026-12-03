@@ -105,6 +105,7 @@ A JSON object with the structure of `config/uav_nmpc.yaml` (a key path `smc/k1` 
 values of that file, which is compiled into the core, not the defaults of the C++ structs. Values are
 read and validated by the same code as the node's parameters (`driver/controller_config.h`).
 
+- The native v1 module accepts `pose_source=simulation`. Physical operation requires numerical IMU samples for freshness and acceleration checks. The physical ROS node supplies these samples.
 - `world_boundary_json` is required: a string, `"null"` for no geofence or the boundary as JSON text.
   The geofence is never defaulted.
 - A key the controller does not read is an error, so a typo cannot leave a default in place. The
@@ -208,7 +209,7 @@ message has none). Quaternions are x, y, z, w as in ROS.
 | `local_pose` | `mavros/local_position/pose` (`geometry_msgs/PoseStamped`) | `position`, `orientation_xyzw` |
 | `local_velocity` | `mavros/local_position/velocity_local` (`geometry_msgs/TwistStamped`) | `linear` (the angular part is not used) |
 | `local_pv` | an explicitly produced complete local position/velocity source pair | `stamp_sec`, `stamp_nsec`, `position`, `velocity` |
-| `imu` | `mavros/imu/data` (`sensor_msgs/Imu`) | the stamp only: the controller counts arrivals and rate, it reads no IMU value |
+| `imu` | `mavros/imu/data` (`sensor_msgs/Imu`) | the v1 native port carries the stamp only. The physical ROS node also reads the numerical IMU sample |
 | `fcu_state` | `mavros/state` (`mavros_msgs/State`) | `connected`, `armed`, `guided`, `manual_input` (0/1), `system_status`, `mode` (NUL-terminated, at most 31 characters) |
 | `battery` | `mavros/battery` (`sensor_msgs/BatteryState`) | `percentage` (telemetry only) |
 | `vrpn_pose` | `pose` (`geometry_msgs/PoseStamped`, the canonical pose; parameter `vrpn_pose_topic` of the node) | `position`, `orientation_xyzw` |
@@ -220,6 +221,19 @@ message has none). Quaternions are x, y, z, w as in ROS.
 producer supplies one `local_pv` event. Separate `local_pose` and `local_velocity` events retain
 their original duties and do not create a pair. Current TRO authoring uses the ROS controller;
 this port does not assert that its native edge has been wired.
+
+A paired planner stage can be scheduled up to 5 seconds ahead of receipt. For a longer
+countdown, publish a fresh stage inside that window. After takeover the physical ROS
+controller ages each stage on a steady clock. It uses the sender's advancing headers
+to keep that epoch across a receiver-only wall-clock adjustment. At the end of the
+three-period grace, paired tracking and legacy world-frame lifting hold the bounded
+braking endpoint on commanded position axes, with zero velocity and acceleration.
+Legacy commands use their effective ignore mask. Body velocity is resolved with local
+heading for world velocity limits, and force fields retain their wire units.
+The legacy interface accepts local and offset frames 1/7/8/9 and its frame-0
+alias for 1. FCU acceptance depends on firmware. PX4 v1.12.3 handles local
+and body frame 1/8, requires complete derivative groups for body commands,
+and rejects force setpoints when acceleration is enabled.
 
 `ref_active_analytic` and `ref_active_sampled` are wired to the reference module's outputs of the same
 meaning; the edge does not map them. The node subscribes to its topics with a queue of 5; the module's

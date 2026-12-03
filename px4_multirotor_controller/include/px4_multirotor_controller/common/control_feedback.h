@@ -10,7 +10,9 @@ namespace px4_multirotor_controller {
 // same declared control frame and preserve their existing numerical controller.
 inline bool readControlFeedback(const SensorData& sensor, TrackingBackend backend,
                                 xgc2_math::control::Se3State& state) {
-    if (!sensor_checks::isControlStateUsableForControl(sensor))
+    // Ground admission checks the full quality mask. An active finite coasting
+    // solution can still drive the airborne controller during a transient optical loss.
+    if (!sensor_checks::isControlStateUsableForControl(sensor, /*allow_mocap_coasting=*/true))
         return false;
     state.position << sensor_checks::worldX(sensor, backend),
         sensor_checks::worldY(sensor, backend), sensor_checks::worldZ(sensor, backend);

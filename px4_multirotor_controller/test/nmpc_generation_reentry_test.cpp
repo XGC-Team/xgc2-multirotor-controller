@@ -1,6 +1,8 @@
 // Same test source links against the reviewed old ELF for the red receipt and
 // the owner driver/core ELF for green. It drives real FSM transitions, not a
 // second control strategy or a copied buffer implementation.
+#include "ground_input_fixture.h"
+
 #include <stdexcept>
 #define VERIFY(condition) do { if (!(condition)) throw std::runtime_error("check failed: " #condition); } while (false)
 #include <iostream>
@@ -29,7 +31,11 @@ int main(int argc, char** argv) {
     ControllerConfig config; config.tracking_backend = TrackingBackend::NMPC; config.takeoff_altitude = 1.0;
     controller.setConfig(config);
     double now = 100.0;
-    auto tick = [&] { controller.update(now += 0.001); };
+    auto tick = [&] {
+        now += 0.001;
+        test::receiveGroundBackendInputs(sensor, now);
+        controller.update(now);
+    };
     auto request = [&](uint32_t id) {
         if (id == event_type::ALTCTL_READY) {
             sensor.fcu_mode = "ALTCTL";

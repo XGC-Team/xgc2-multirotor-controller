@@ -1,3 +1,4 @@
+#include "px4_multirotor_controller/common/control_feedback.h"
 #include "px4_multirotor_controller/uav/flight_state.h"
 
 #include <algorithm>
@@ -23,6 +24,16 @@ uint32_t diagnosticId(FlightCommand command) {
     }
     return event_type::UNKNOWN;
 }
+constexpr std::array<FlightSignal, 19> kSafetyOrder = {
+    FlightSignal::VrpnPoseInvalid, FlightSignal::LocalPoseInvalid,
+    FlightSignal::MocapGrossBounds, FlightSignal::LocalGrossBounds,
+    FlightSignal::VrpnJump, FlightSignal::LocalJump,
+    FlightSignal::AlignedPoseError, FlightSignal::TimeoutVrpnPose,
+    FlightSignal::Geofence, FlightSignal::VelocityXY, FlightSignal::VelocityZ,
+    FlightSignal::SaturationXY, FlightSignal::SaturationZ, FlightSignal::EstimateUnusable,
+    FlightSignal::TimeoutEstimate, FlightSignal::TimeoutLocalPosition,
+    FlightSignal::TimeoutLocalVelocity, FlightSignal::TimeoutImu, FlightSignal::TimeoutFcuState};
+
 }  // namespace
 
 FlightSpec::Time FlightRuntime::asClock(double seconds) {
@@ -38,7 +49,9 @@ FlightRuntime::FlightRuntime(DroneController& controller)
 
 bool FlightRuntime::postCommand(FlightCommand command) {
     std::lock_guard<std::mutex> lock(commands_mutex_);
-    // These are the original engine's pending capacity and turn batch limit.
+    // An abort immediately retires any outstanding ARM, including when the
+    // command FIFO is full and the caller must retry delivery of Land.
+    if (command == FlightCommand::Land) controller_.revokeGroundArm();
     if (pending_commands_.size() >= 4096)
         return false;
     pending_commands_.push_back(command);
@@ -69,20 +82,20 @@ void FlightRuntime::selectSignal(FlightSignal signal) {
     selected_signal_ = static_cast<size_t>(std::distance(signals_.begin(), it));
 }
 
+bool FlightRuntime::hasAnySafetySignal() const {
+    for (const auto signal : kSafetyOrder) {
+        if (hasSignal(signal)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::optional<FlightSpec::Outcome> FlightRuntime::normalPreemption() {
-    // Rule order of the existing Normal parent; sensor edges precede Land.
-    constexpr std::array<FlightSignal, 19> safety_order = {
-        FlightSignal::VrpnPoseInvalid, FlightSignal::LocalPoseInvalid,
-        FlightSignal::MocapGrossBounds, FlightSignal::LocalGrossBounds,
-        FlightSignal::VrpnJump, FlightSignal::LocalJump,
-        FlightSignal::AlignedPoseError, FlightSignal::TimeoutVrpnPose,
-        FlightSignal::Geofence, FlightSignal::VelocityXY, FlightSignal::VelocityZ,
-        FlightSignal::SaturationXY, FlightSignal::SaturationZ, FlightSignal::EstimateUnusable,
-        FlightSignal::TimeoutEstimate, FlightSignal::TimeoutLocalPosition,
-        FlightSignal::TimeoutLocalVelocity, FlightSignal::TimeoutImu, FlightSignal::TimeoutFcuState};
-    for (const auto signal : safety_order) {
+    for (const auto signal : kSafetyOrder) {
         if (hasSignal(signal)) {
             selectSignal(signal);
+            safety_preempted_ = true;
             const auto& ev = health_.lastSafetyTrigger();
             controller_.logError(
                 "[FlightRuntime] Emergency Landing triggered: signal=%u reason=%s "
@@ -107,6 +120,9 @@ std::optional<FlightSpec::Outcome> FlightRuntime::takeoffPreemption() {
 bool FlightRuntime::update() {
     commands_.clear();
     bool more_commands = false;
+    bool pending_land = false;
+    uint64_t arm_generation;
+    const auto checked_at = GroundArmAuthorization::Clock::now();
     {
         std::lock_guard<std::mutex> lock(commands_mutex_);
         const size_t take = std::min<size_t>(64, pending_commands_.size());
@@ -115,6 +131,9 @@ bool FlightRuntime::update() {
             pending_commands_.pop_front();
         }
         more_commands = !pending_commands_.empty();
+        arm_generation = controller_.groundArmGeneration();
+        pending_land = more_commands && std::find(pending_commands_.begin(), pending_commands_.end(),
+                                                   FlightCommand::Land) != pending_commands_.end();
     }
     const size_t fresh_imu_signals = signals_.size();
     signals_.insert(signals_.end(), deferred_signals_.begin(), deferred_signals_.end());
@@ -123,21 +142,87 @@ bool FlightRuntime::update() {
     for (const auto command : commands_) diagnostic_events_.push_back(diagnosticId(command));
     selected_signal_.reset();
     selected_command_ = false;
+    safety_preempted_ = false;
 
     health_.onTick();                         // HEALTH, using the previous setpoint
     for (size_t i = 0; i < fresh_imu_signals; ++i)
         diagnostic_events_.push_back(static_cast<uint32_t>(signals_[i]));
     const size_t control_signal_start = signals_.size();
+    const size_t effects_before_leaf = controller_.flightEffects().size();
     state_.dispatch(FlightTick{});            // active CONTROL leaf
     auto choice = state_.dispatch(FlightChoose{}, *this);
     const bool transitioned = !std::holds_alternative<Stay>(choice);
+    if (std::holds_alternative<TakeoffArmRequestState>(state_.state())) {
+        const auto has_positive_arm = [&] {
+            const auto& effects = controller_.flightEffects();
+            return std::any_of(
+                effects.begin() + static_cast<std::ptrdiff_t>(effects_before_leaf),
+                effects.end(), [](const FlightEffect& effect) {
+                    const auto* request = std::get_if<FlightArmRequest>(&effect);
+                    return request && request->arm;
+                });
+        };
+        if (transitioned || pending_land) {
+            if (has_positive_arm()) {
+                controller_.logWarn(
+                    "[FlightRuntime] Discarded positive ARM request before dispatch "
+                    "(transitioned=%d pending_land=%d)",
+                    transitioned ? 1 : 0, pending_land ? 1 : 0);
+            }
+            controller_.revokeGroundArm();
+            controller_.discardGroundArmEffects(effects_before_leaf);
+        } else {
+            // FlightChoose accepted all ground predicates for this turn. Bound the
+            // remaining lease to the evidence itself, even if the owner stops running.
+            const auto remaining = health_.groundAdmissionRemaining();
+            if (remaining && *remaining > 0.0) {
+                using Clock = GroundArmAuthorization::Clock;
+                controller_.authorizeGroundArmEffects(effects_before_leaf, arm_generation,
+                    checked_at + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(*remaining)));
+            } else {
+                if (has_positive_arm()) {
+                    controller_.logWarn(
+                        "[FlightRuntime] Discarded positive ARM request before dispatch: "
+                        "ground admission lease unavailable (remaining=%.4f s)",
+                        remaining ? *remaining : -1.0);
+                }
+                controller_.revokeGroundArm();
+                controller_.discardGroundArmEffects(effects_before_leaf);
+            }
+        }
+    }
     if (transitioned) {
         if (!selected_signal_ && !selected_command_) diagnostic_events_.push_back(0);
+        const bool entering_landing = std::holds_alternative<Enter<LandingState>>(choice);
+        if (entering_landing || safety_preempted_) {
+            controller_.stripPreemptedLeafEffects(effects_before_leaf, safety_preempted_);
+        }
+        {
+            // Never allow stale queued Track commands from an earlier phase (even beyond the
+            // 64-command turn batch) to survive a state transition and trigger Custom1 later.
+            std::lock_guard<std::mutex> lock(commands_mutex_);
+            const bool aborted_arm = std::holds_alternative<TakeoffArmRequestState>(state_.state()) &&
+                                     std::holds_alternative<Enter<SelfCheckState>>(choice);
+            pending_commands_.erase(std::remove_if(pending_commands_.begin(), pending_commands_.end(),
+                [aborted_arm](FlightCommand cmd) {
+                    return cmd == FlightCommand::Track || (aborted_arm && cmd == FlightCommand::Takeoff);
+                }), pending_commands_.end());
+            more_commands = !pending_commands_.empty();
+        }
         state_.dispatch(FlightExit{});
         state_.apply(std::move(choice), asClock(controller_.getCurrentTime()));
         state_.dispatch(FlightEnter{});
     } else {
-        for (const auto command : commands_) state_.dispatch(command);
+        const bool hover_override = hasCommand(FlightCommand::Hover);
+        for (const auto command : commands_) {
+            if (hover_override && command == FlightCommand::Track) {
+                continue;
+            }
+            state_.dispatch(command);
+        }
+        if (hover_override) {
+            controller_.clearCustom1Request();
+        }
     }
     // Unconsumed events generated by CONTROL were deferred by the old engine
     // for one turn; events from HEALTH were not.
@@ -177,9 +262,6 @@ std::optional<double> FlightRuntime::nextWake() const {
         } else if constexpr (std::is_same_v<S, TakeoffAscendingState>) {
             if (const auto timeout = state.timeoutAfterEntry())
                 due = earlierDeadline(due, entryDeadline(*timeout, true));
-        } else if constexpr (std::is_same_v<S, LandingState>) {
-            if (const auto timeout = state.timeoutAfterEntry())
-                due = earlierDeadline(due, entryDeadline(*timeout, false));
         }
     }, state_.state());
     return due;
@@ -224,10 +306,19 @@ FlightState FlightRuntime::flightState() const {
     }, state_.state());
 }
 
+bool FlightRuntime::groundInputsReady() const {
+    const auto& sensor = controller_.getSensorData();
+    const auto backend = controller_.getConfig().tracking_backend;
+    xgc2_math::control::Se3State feedback;
+    return !hasAnySafetySignal() &&
+           sensor_checks::areSensorsReady(sensor, backend) &&
+           (!trackingUsesFusedEstimate(backend) || readControlFeedback(sensor, backend, feedback)) &&
+           !health_.isPoseTimedOut() && !health_.isFcuStateTimedOut() &&
+           health_.isCalibratedImuFresh() && health_.isAlignedPoseConsistentAndFresh();
+}
+
 FlightSpec::Outcome FlightSpec::handle(SelfCheckState&, const FlightChoose&, FlightRuntime& rt) {
-    const auto& sensor = rt.controller_.getSensorData();
-    if (sensor_checks::areSensorsReady(sensor, rt.controller_.getConfig().tracking_backend))
-        return Enter{ReadyState(rt.controller_)};
+    if (rt.groundInputsReady()) return Enter{ReadyState(rt.controller_)};
     return Stay{};
 }
 
@@ -235,8 +326,7 @@ FlightSpec::Outcome FlightSpec::handle(ReadyState&, const FlightChoose&, FlightR
     const auto& sensor = rt.controller_.getSensorData();
     const auto backend = rt.controller_.getConfig().tracking_backend;
     if (sensor_checks::isAirborne(sensor, backend)) return Enter{LandingState(rt.controller_)};
-    if (!sensor_checks::areSensorsReady(sensor, backend) || rt.health_.isPoseTimedOut())
-        return Enter{SelfCheckState(rt.controller_)};
+    if (!rt.groundInputsReady()) return Enter{SelfCheckState(rt.controller_)};
     if (rt.hasCommand(FlightCommand::Takeoff)) {
         rt.selected_command_ = true;
         rt.health_.resetSafetyLatches();
@@ -267,8 +357,22 @@ FlightSpec::Outcome FlightSpec::handle(TakeoffOffboardRequestState&, const Fligh
     return Stay{};
 }
 
-FlightSpec::Outcome FlightSpec::handle(TakeoffArmRequestState&, const FlightChoose&, FlightRuntime& rt) {
+FlightSpec::Outcome FlightSpec::handle(TakeoffArmRequestState& arm, const FlightChoose&, FlightRuntime& rt) {
     if (auto preemption = rt.takeoffPreemption()) return std::move(*preemption);
+    const auto& sensor = rt.controller_.getSensorData();
+    if (arm.offboardSessionLost() || (!sensor.fcu_armed && !sensor_checks::isOffboardMode(sensor))) {
+        // A later OFFBOARD or armed report cannot resume an aborted ground sequence.
+        rt.safety_preempted_ = true;
+        return Enter{SelfCheckState(rt.controller_)};
+    }
+    if (!rt.groundInputsReady()) {
+        // The leaf may have enqueued an ARM retry on this same turn. Retire it
+        // before effect delivery and require a new takeoff request after recovery.
+        rt.safety_preempted_ = true;
+        if (sensor_checks::isFcuArmed(rt.controller_.getSensorData()))
+            return Enter{LandingState(rt.controller_)};
+        return Enter{SelfCheckState(rt.controller_)};
+    }
     if (rt.hasSignal(FlightSignal::ArmReady)) {
         rt.selectSignal(FlightSignal::ArmReady);
         return Enter{TakeoffAscendingState(rt.controller_)};
@@ -283,10 +387,6 @@ FlightSpec::Outcome FlightSpec::handle(TakeoffAscendingState&, const FlightChoos
         rt.selected_command_ = true;
         return Enter{HoverState(rt.controller_)};
     }
-    if (rt.hasCommand(FlightCommand::Track) && rt.controller_.custom1ReferenceReady()) {
-        rt.selected_command_ = true;
-        return Enter{Custom1State(rt.controller_)};
-    }
     if (rt.hasSignal(FlightSignal::AltitudeReached)) {
         rt.selectSignal(FlightSignal::AltitudeReached);
         return Enter{HoverState(rt.controller_)};
@@ -295,18 +395,21 @@ FlightSpec::Outcome FlightSpec::handle(TakeoffAscendingState&, const FlightChoos
         rt.selectSignal(FlightSignal::TakeoffTimeout);
         return Enter{LandingState(rt.controller_)};
     }
-    if (rt.controller_.custom1Requested() && rt.controller_.custom1ReferenceReady())
-        return Enter{Custom1State(rt.controller_)};
     return Stay{};
 }
 
 FlightSpec::Outcome FlightSpec::handle(HoverState&, const FlightChoose&, FlightRuntime& rt) {
     if (auto normal = rt.normalPreemption()) return std::move(*normal);
-    if (rt.hasCommand(FlightCommand::Track) && rt.controller_.custom1ReferenceReady()) {
+    if (rt.hasCommand(FlightCommand::Hover)) {
+        rt.controller_.clearCustom1Request();
+        rt.selected_command_ = true;
+        return Stay{};
+    }
+    if (rt.hasCommand(FlightCommand::Track)) {
         rt.selected_command_ = true;
         return Enter{Custom1State(rt.controller_)};
     }
-    if (rt.controller_.custom1Requested() && rt.controller_.custom1ReferenceReady())
+    if (rt.controller_.custom1Requested())
         return Enter{Custom1State(rt.controller_)};
     return Stay{};
 }

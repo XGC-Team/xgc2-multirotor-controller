@@ -226,7 +226,9 @@ int main() {
     ros::NodeHandle nh;
     ControllerOutputWorker rpc;
     Px4ServiceOutputConsumer consumer(nh, rpc);
-    const FlightArmRequest arm{0.0, true};
+    auto epoch = std::make_shared<GroundArmEpoch>();
+    const GroundArmAuthorization authorization{epoch,1,GroundArmAuthorization::Clock::now()+std::chrono::seconds(5)};
+    const FlightArmRequest arm{0.0, true, ArmIntentSource::Other, authorization};
     const FlightModeRequest mode{0.0, "OFFBOARD"};
     auto& boundary = ros::services();
     assert(consumer.handle(arm));
@@ -310,6 +312,19 @@ int main() {
     assert(boundary.logs.back().find("request=2 ") != std::string::npos);
     disarm(true, true, "outcome=accepted mav_result=0");
     assert(boundary.logs.back().find("request=3 ") != std::string::npos);
+    const auto before_denials = boundary.calls.size();
+    const auto logs_before_denials = boundary.logs.size();
+    auto expired = arm;
+    expired.authorization.expires = GroundArmAuthorization::Clock::now();
+    assert(consumer.handle(expired));
+    assert(consumer.handle(FlightArmRequest{0.0, true}));
+    assert(consumer.handle(arm));
+    epoch->generation.fetch_add(1);
+    rpc.drain(nh);
+    assert(boundary.calls.size() == before_denials);
+    assert(boundary.logs.size() == logs_before_denials + 3);
+    for (size_t i = logs_before_denials; i < boundary.logs.size(); ++i)
+        assert(boundary.logs[i].find("Suppressed ARM dispatch") != std::string::npos);
     assert(!consumer.handle(FlightNmpcRequest{0.0, 0, 0}));
     std::cout << "0 initialization probes; 2 nonpersistent clients once; 6 async real task calls/results\n";
 }
@@ -322,7 +337,7 @@ WORKER = r'''
 #include "px4_multirotor_controller/output/px4_command.h"
 #include <type_traits>
 namespace px4_multirotor_controller {
-struct OutputArm { bool arm; ros::ServiceClient* client; NormalDisarmTrace trace; };
+struct OutputArm { bool arm; ros::ServiceClient* client; NormalDisarmTrace trace; GroundArmAuthorization authorization{}; };
 struct OutputMode { std::string mode; ros::ServiceClient* client; };
 struct ControllerOutputWorker {
     std::vector<std::variant<OutputArm, OutputMode>> pending;
@@ -332,7 +347,7 @@ struct ControllerOutputWorker {
         for (auto& item : pending) std::visit([](const auto& value) {
             using T = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<T, OutputArm>)
-                detail::sendArmDisarmCommand(value.client, value.arm, "ArmOutputTask", &value.trace);
+                detail::sendArmDisarmCommand(value.client, value.arm, "ArmOutputTask", &value.trace, value.authorization);
             else detail::sendModeCommand(value.client, value.mode);
         }, item);
         pending.clear();

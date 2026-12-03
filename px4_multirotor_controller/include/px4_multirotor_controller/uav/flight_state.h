@@ -87,6 +87,8 @@ class FlightRuntime {
     double entryDeadline(double seconds, bool strict) const;
     bool hasCommand(FlightCommand command) const;
     bool hasSignal(FlightSignal signal) const;
+    bool hasAnySafetySignal() const;
+    bool groundInputsReady() const;
     void selectSignal(FlightSignal signal);
     std::optional<FlightSpec::Outcome> normalPreemption();
     std::optional<FlightSpec::Outcome> takeoffPreemption();
@@ -102,6 +104,7 @@ class FlightRuntime {
     std::vector<FlightSignal> deferred_signals_;
     std::optional<size_t> selected_signal_;
     bool selected_command_{false};
+    bool safety_preempted_{false};
     std::vector<uint32_t> diagnostic_events_;
 };
 

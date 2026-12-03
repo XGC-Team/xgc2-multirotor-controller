@@ -8,15 +8,16 @@ namespace px4_multirotor_controller {
 HoverState::HoverState(DroneController& controller) : controller_(controller) {}
 
 std::optional<double> HoverState::nextWake() const {
-    return setpoint_publish_timer_.dueAt(SETPOINT_PUBLISH_INTERVAL);
+    return controller_.intervalDeadline(last_setpoint_s_, SETPOINT_PUBLISH_INTERVAL);
 }
 
 void HoverState::onEnter() {
     controller_.logInfo("[HoverState] Entering Hover State");
+    controller_.clearCustom1Request();
 
     configureHoverSetpoint();
     controller_.emitFlightEffect(FlightSetpoint{controller_.getCurrentTime()});
-    setpoint_publish_timer_.start();
+    last_setpoint_s_ = controller_.intervalTime();
     return;
 }
 
@@ -26,9 +27,15 @@ void HoverState::configureHoverSetpoint() {
     Setpoint& setpoint = controller_.getSetpoint();
 
     const auto backend = config.tracking_backend;
-    setpoint.x = sensor_checks::worldX(sensor_data, backend);
-    setpoint.y = sensor_checks::worldY(sensor_data, backend);
-    setpoint.z = sensor_checks::worldZ(sensor_data, backend);
+    if (const auto handoff = controller_.consumeHandoffHoverPosition(); handoff.has_value()) {
+        setpoint.x = handoff->x();
+        setpoint.y = handoff->y();
+        setpoint.z = handoff->z();
+    } else {
+        setpoint.x = sensor_checks::worldX(sensor_data, backend);
+        setpoint.y = sensor_checks::worldY(sensor_data, backend);
+        setpoint.z = sensor_checks::worldZ(sensor_data, backend);
+    }
     setpoint.vx = 0.0;
     setpoint.vy = 0.0;
     setpoint.vz = 0.0;
@@ -36,20 +43,15 @@ void HoverState::configureHoverSetpoint() {
     setpoint.ay = 0.0;
     setpoint.az = 0.0;
     setpoint.yaw_rate = 0.0;
+    setpoint.coordinate_frame = 1;
     setpoint.type_mask = HOVER_POSITION_VELOCITY_TYPE_MASK;
 
+    controller_.updateHoverYaw(setpoint, controller_.getCurrentTime(), true);
     if (config.enable_yaw_control) {
-        setpoint.qx = sensor_checks::worldQx(sensor_data, backend);
-        setpoint.qy = sensor_checks::worldQy(sensor_data, backend);
-        setpoint.qz = sensor_checks::worldQz(sensor_data, backend);
-        setpoint.qw = sensor_checks::worldQw(sensor_data, backend);
-        setpoint.type_mask &= ~IGNORE_YAW_BIT;
-        controller_.logInfo("[HoverState] Yaw control enabled: holding current yaw");
+        controller_.logInfo(
+            "[HoverState] Yaw control enabled: smooth alignment toward %.3f rad",
+            config.yaw_smoother.hover_target_yaw_rad);
     } else {
-        setpoint.qx = 0.0;
-        setpoint.qy = 0.0;
-        setpoint.qz = 0.0;
-        setpoint.qw = 1.0;
         controller_.logInfo("[HoverState] Yaw control disabled: ignoring yaw");
     }
 
@@ -63,25 +65,29 @@ void HoverState::onTick() {
 }
 
 void HoverState::onEvent(FlightCommand command) {
+    if (command == FlightCommand::Hover) {
+        controller_.clearCustom1Request();
+        return;
+    }
     if (command == FlightCommand::Track) {
         controller_.requestCustom1Tracking();
-        if (!controller_.custom1ReferenceReady()) {
-            controller_.logWarn(
-                "[HoverState] custom1 latched; waiting for ready initial reference");
-        }
     }
     return;
 }
 
 void HoverState::publishSetpointIfDue() {
-    if (shouldRunEvery(setpoint_publish_timer_, SETPOINT_PUBLISH_INTERVAL, true)) {
-        controller_.emitFlightEffect(FlightSetpoint{controller_.getCurrentTime()});
+    if (controller_.intervalTime() >= controllerDueAt(last_setpoint_s_, SETPOINT_PUBLISH_INTERVAL)) {
+        last_setpoint_s_ = controller_.intervalTime();
+        const double now = controller_.getCurrentTime();
+        Setpoint& setpoint = controller_.getSetpoint();
+        setpoint.coordinate_frame = 1;
+        controller_.updateHoverYaw(setpoint, now, false);
+        controller_.emitFlightEffect(FlightSetpoint{now});
     }
 }
 
 void HoverState::onExit() {
     controller_.logInfo("[HoverState] Exiting Hover State");
-    setpoint_publish_timer_.stop();
     return;
 }
 

@@ -27,6 +27,7 @@ class TakeoffArmRequestState {
     void onTick();
     void onExit();
     std::optional<double> nextWake() const;
+    bool offboardSessionLost() const;
 
    private:
     void publishSetpointIfDue();
@@ -38,6 +39,7 @@ class TakeoffArmRequestState {
     ControllerTimer arm_request_timer_;       // ARM 请求计时器
     ControllerTimer setpoint_publish_timer_;  // Setpoint 输出事件节流计时器
     int confirmed_arm_frames_{0};         // 接收到的连续 ARM 状态帧数
+    uint64_t confirmed_offboard_session_{0};
     bool arm_ready_event_posted_{false};  // 是否已经投递 ARM_READY
 
     static constexpr int REQUIRED_ARM_FRAMES = 1;

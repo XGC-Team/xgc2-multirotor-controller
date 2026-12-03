@@ -432,6 +432,7 @@ TEST(ControllerModuleParity, ScriptedFlightWithDfbcTracking) {
     Totals t;
     replay(controller_replay::scriptedFlight({}), scriptedConfig("dfbc"),
            scriptedOracle(pmc::TrackingBackend::DFBC), t);
+    // The final 500 ms of input silence is inside the in-flight pose-loss window.
     ASSERT_FALSE(t.states.empty());
     EXPECT_EQ(t.states.back(), "Custom1");
     EXPECT_EQ(t.activations, 1U);
@@ -442,6 +443,7 @@ TEST(ControllerModuleParity, ScriptedFlightWithNmpcTrackingSolvedOnTheWorkerThre
     Totals t;
     replay(controller_replay::scriptedFlight({}), scriptedConfig("nmpc"),
            scriptedOracle(pmc::TrackingBackend::NMPC), t);
+    // The final 500 ms of input silence is inside the in-flight pose-loss window.
     ASSERT_FALSE(t.states.empty());
     EXPECT_EQ(t.states.back(), "Custom1");
     EXPECT_EQ(t.activations, 1U);

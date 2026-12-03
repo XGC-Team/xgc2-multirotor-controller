@@ -13,6 +13,9 @@ std::optional<double> SelfCheckState::nextWake() const {
 
 void SelfCheckState::onEnter() {
     controller_.logInfo("[SelfCheckState] Entering SelfCheck State");
+    controller_.clearCustom1Request();
+    controller_.clearHandoffHoverPosition();
+    controller_.resetYawSmoother();
 
     // 启动日志计时器
     status_log_timer_.start();
@@ -29,32 +32,34 @@ void SelfCheckState::onTick() {
             sensor_data.local_pos_stats.is_active && !sensor_data.local_pose_invalid;
         const auto& distance = controller_.getPositionDistance();
         const char* consistency =
-            !distance.available ? "WAIT" : (distance.exceeded ? "OVER" : "OK");
+            !distance.available ? "WAIT"
+                                : ((distance.exceeded || distance.yaw_exceeded) ? "OVER" : "OK");
+        const double yaw_deg = distance.yaw_error_rad * 180.0 / 3.14159265358979323846;
 
         if (trackingUsesFusedEstimate(controller_.getConfig().tracking_backend) &&
             sensor_data.feedback_source == FeedbackSource::RIGID_ESTIMATE) {
             controller_.logInfo(
                 "[SelfCheckState] Checking sensors... "
                 "ControlState:%s(state_estimator est=%u flags=0x%08x) State:%s LocalPos:%s Pose:%s "
-                "PoseConsistency:%s Diff:%.3fm FCU:%s(%s)",
+                "PoseConsistency:%s Diff:%.3fm YawDiff:%.1fdeg FCU:%s(%s)",
                 sensor_checks::isControlStateUsableForControl(sensor_data) ? "OK" : "X",
                 static_cast<unsigned>(sensor_data.uav_state_estimator_state),
                 static_cast<unsigned>(sensor_data.uav_state_estimator_flags),
                 sensor_data.state_stats.is_active ? "OK" : "X",
                 sensor_data.local_pose_invalid ? "INVALID" : (local_pose_active ? "OK" : "X"),
                 sensor_data.vrpn_pose_invalid ? "INVALID" : (vrpn_pose_active ? "OK" : "X"),
-                consistency, distance.metres, sensor_data.fcu_connected ? "OK" : "X",
+                consistency, distance.metres, yaw_deg, sensor_data.fcu_connected ? "OK" : "X",
                 sensor_data.fcu_mode.c_str());
         } else {
             controller_.logInfo(
                 "[SelfCheckState] Checking sensors... LocalPos:%s Velocity:%s "
-                "IMU:%s State:%s Pose:%s PoseConsistency:%s Diff:%.3fm FCU:%s(%s)",
+                "IMU:%s State:%s Pose:%s PoseConsistency:%s Diff:%.3fm YawDiff:%.1fdeg FCU:%s(%s)",
                 sensor_data.local_pose_invalid ? "INVALID" : (local_pose_active ? "OK" : "X"),
                 sensor_data.local_velocity_stats.is_active ? "OK" : "X",
                 sensor_data.imu_stats.is_active ? "OK" : "X",
                 sensor_data.state_stats.is_active ? "OK" : "X",
                 sensor_data.vrpn_pose_invalid ? "INVALID" : (vrpn_pose_active ? "OK" : "X"),
-                consistency, distance.metres, sensor_data.fcu_connected ? "OK" : "X",
+                consistency, distance.metres, yaw_deg, sensor_data.fcu_connected ? "OK" : "X",
                 sensor_data.fcu_mode.c_str());
         }
 

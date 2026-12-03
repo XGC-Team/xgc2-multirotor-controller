@@ -32,7 +32,7 @@ class DroneRosNode {
    private:
     void requestTurn();
     void runTurn();
-    void armDeadline();
+    void armDeadline(const Time& domain_turn, const Time& liveness_turn);
     void dispatchOutputEffects(const std::vector<FlightEffect>& effects);
     void loadControllerConfig();
     void loadVrpnQualityConfig();
@@ -64,6 +64,8 @@ class DroneRosNode {
     std::unique_ptr<TrajectoryInputProducer> trajectory_input_producer_;
     std::optional<ros1_utils::QueuedOwnerTurn> turn_;
     std::optional<ros1_utils::DomainDeadline<uint64_t>> deadline_;
+    ros::SteadyTimer steady_timer_;
+    std::optional<uint64_t> armed_steady_ns_;
     std::mutex turn_mutex_;
     bool accepting_turns_{true};
 };

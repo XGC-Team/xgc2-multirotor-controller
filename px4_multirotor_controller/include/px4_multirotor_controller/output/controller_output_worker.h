@@ -20,6 +20,7 @@ struct OutputArm {
     bool arm{false};
     ros::ServiceClient* client{nullptr};
     NormalDisarmTrace trace;
+    GroundArmAuthorization authorization{};
 };
 struct OutputMode { std::string mode; ros::ServiceClient* client; };
 struct OutputEvents { ros::Publisher publisher; std_msgs::UInt32MultiArray message; };

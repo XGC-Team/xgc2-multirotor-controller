@@ -44,6 +44,7 @@ struct Config {
 };
 struct Setpoint {
     uint16_t type_mask{0};
+    uint8_t coordinate_frame{0};
     double x{0}, y{0}, z{0}, vx{0}, vy{0}, vz{0}, ax{0}, ay{0}, az{0};
     double qx{0}, qy{0}, qz{0}, qw{1}, yaw_rate{0};
 };
@@ -61,13 +62,18 @@ struct DroneController {
     std::vector<std::string> warnings;
     std::vector<FlightEffect> outputs;
     std::vector<FlightSignal> signals;
-    double elapsed_seconds{0};
-    std::chrono::duration<double> flightElapsed() const { return std::chrono::duration<double>(elapsed_seconds); }
+    double intervalTime() const { return now; }
+    double intervalDeadline(double start, double interval) const { return controllerDueAt(start, interval); }
     void emitFlightSignal(FlightSignal signal) { signals.push_back(signal); }
     void emitFlightEffect(FlightEffect effect) { outputs.push_back(std::move(effect)); }
     void clearCustom1Request() {}
+    void clearHandoffHoverPosition() {}
+    void resetYawSmoother() {}
     bool local_faulted{false};
-    bool isLocalPositionFaulted() const { return local_faulted; }
+    bool isLocalPositionFaulted() const {
+        return local_faulted || sensor.local_pose_invalid || !sensor.local_pos_stats.is_active ||
+            (sensor.last_valid_local_rx_s && now - *sensor.last_valid_local_rx_s > config.safety.pose_stale_timeout_s);
+    }
     const SensorData& getSensorData() const { return sensor; }
     const Config& getConfig() const { return config; }
     Setpoint& getSetpoint() { return setpoint; }
@@ -117,7 +123,7 @@ size_t count(const std::vector<FlightSignal>& signals, uint32_t id) {
     });
 }
 void tick(TestLanding& landing, DroneController& controller) {
-    controller.now += .01;
+    controller.now += .05;
     landing.onTick();
 }
 void settle(TestLanding& landing, DroneController& controller) {
@@ -129,7 +135,7 @@ void testTimeoutAndLateDisarmConfirmation() {
     DroneController controller;
     TestLanding landing(controller);
     landing.onEnter();
-    controller.elapsed_seconds = 100;
+    controller.now += 100;
     tick(landing, controller);
     assert(controller.signals.empty());
     assert(count(controller.outputs, output_event_type::REQUEST_ARMING) == 0);

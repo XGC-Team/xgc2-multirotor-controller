@@ -1,3 +1,5 @@
+#include "ground_input_fixture.h"
+
 #include <gtest/gtest.h>
 #include <atomic>
 #include <condition_variable>
@@ -7,6 +9,252 @@
 #include "px4_multirotor_controller/driver/controller_driver.h"
 #include "px4_multirotor_controller/driver/controller_config.h"
 using namespace px4_multirotor_controller;
+namespace {
+void checkReplayedSourceWindow(int sample_count) {
+    SCOPED_TRACE(sample_count);
+    SensorData sensor;
+    sensor.requires_calibrated_imu = true;
+    ControllerDriver driver(sensor);
+    driver.start(Time(100));
+    BodyInertialInput imu;
+    imu.orientation = Eigen::Quaterniond::Identity();
+    imu.specific_force.z() = driver.controller().getConfig().nmpc.gravity;
+    double arrival = 20.0;
+    const auto sample = [&](uint64_t stamp_ns, bool expect_accept) {
+        arrival += 0.02;
+        const auto sec = static_cast<uint32_t>(stamp_ns / 1000000000ULL);
+        const auto nsec = static_cast<uint32_t>(stamp_ns % 1000000000ULL);
+        SCOPED_TRACE(::testing::Message() << "stamp=" << stamp_ns << " arrival=" << arrival);
+        const auto local = ingestLocalPoseSample(sensor, sec, nsec, arrival, 0, 0, 1,
+                                                  0, 0, 0, 1, arrival);
+        const auto optical = ingestVrpnPoseSample(sensor, sec, nsec, arrival, 0, 0, 1,
+                                                   0, 0, 0, 1, arrival);
+        EXPECT_EQ(isPoseIngressAccepted(local), expect_accept);
+        EXPECT_EQ(isPoseIngressAccepted(optical), expect_accept);
+        imu.stamp_sec = Time(sec, nsec).toSec();
+        EXPECT_EQ(driver.ingestBodyImu(imu, arrival, arrival), expect_accept);
+    };
+    const uint64_t base = 100000000000ULL;
+    for (int i = 0; i < sample_count; ++i) sample(base + i * 20000000ULL, true);
+    const double last_good = arrival;
+    for (int i = 0; i < 200; ++i) sample(base + (i % sample_count) * 20000000ULL, false);
+    EXPECT_GT(arrival - last_good, driver.controller().getConfig().safety.pose_stale_timeout_s);
+    EXPECT_DOUBLE_EQ(sensor.last_valid_local_rx_monotonic_s.value(), last_good);
+    EXPECT_DOUBLE_EQ(sensor.last_valid_vrpn_rx_monotonic_s.value(), last_good);
+    EXPECT_DOUBLE_EQ(sensor.calibrated_imu_monotonic_s.value(), last_good);
+    EXPECT_EQ(sensor.local_clock_reset_count, 0u);
+    EXPECT_EQ(sensor.vrpn_clock_reset_count, 0u);
+    sensor.local_pos_stats.is_active = true;
+    // A genuine small reset has new stamps inside the exactly known suffix.
+    // A large reset can also establish a new interval below the old origin.
+    const uint64_t high = base + (sample_count - 1) * 20000000ULL;
+    // Off-grid stamps can prove a new epoch even in the evicted prefix.
+    const uint64_t small_reset = sample_count > 32 ? base + 1000000ULL : high - 48000000ULL;
+    for (uint64_t reset : std::array<uint64_t, 2>{small_reset, base - 3000000000ULL}) {
+        for (int i = 0; i < 4; ++i) sample(reset + i * 20000000ULL, i >= 2);
+    }
+    EXPECT_EQ(sensor.local_clock_reset_count, 2u);
+    EXPECT_EQ(sensor.vrpn_clock_reset_count, 2u);
+    driver.stop();
+}
+}  // namespace
+
+TEST(ControllerIngress, FourStampReplayCannotRenewPoseOrCalibratedImuButNewEpochsRecover) {
+    checkReplayedSourceWindow(4);
+}
+
+TEST(ControllerIngress, ThirtyThreeAndFiftyStampReplaysCannotRenewPoseOpticalOrImu) {
+    checkReplayedSourceWindow(33);
+    checkReplayedSourceWindow(50);
+}
+
+TEST(ControllerIngress, JitteredHistoryStillConfirmsGenuineBackstepWithinTimeout) {
+    SensorData sensor;
+    sensor.requires_calibrated_imu = true;
+    sensor.local_pos_stats.is_active = true;
+    ControllerDriver driver(sensor);
+    driver.start(Time(100));
+    BodyInertialInput imu;
+    imu.orientation = Eigen::Quaterniond::Identity();
+    imu.specific_force.z() = driver.controller().getConfig().nmpc.gravity;
+    double arrival = 20.0;
+    const auto sample = [&](uint64_t stamp_ns, bool expect_accept) {
+        arrival += 0.02;
+        const auto sec = static_cast<uint32_t>(stamp_ns / 1000000000ULL);
+        const auto nsec = static_cast<uint32_t>(stamp_ns % 1000000000ULL);
+        SCOPED_TRACE(::testing::Message() << "stamp=" << stamp_ns << " arrival=" << arrival);
+        const auto local = ingestLocalPoseSample(sensor, sec, nsec, arrival, 0, 0, 1,
+                                                 0, 0, 0, 1, arrival);
+        const auto optical = ingestVrpnPoseSample(sensor, sec, nsec, arrival, 0, 0, 1,
+                                                  0, 0, 0, 1, arrival);
+        EXPECT_EQ(isPoseIngressAccepted(local), expect_accept);
+        EXPECT_EQ(isPoseIngressAccepted(optical), expect_accept);
+        imu.stamp_sec = Time(sec, nsec).toSec();
+        EXPECT_EQ(driver.ingestBodyImu(imu, arrival, arrival), expect_accept);
+    };
+
+    // R3 counterexample: 50 Hz from 100..112 s with 1 ns displacement on an earlier stamp.
+    const uint64_t base = 100000000000ULL;
+    for (int i = 0; i <= 600; ++i) {
+        const uint64_t jitter = (i == 1) ? 1ULL : 0ULL;
+        sample(base + static_cast<uint64_t>(i) * 20000000ULL + jitter, true);
+    }
+    const double before_backstep = arrival;
+    // Genuine backstep to 108.000001 s advancing by 20 ms confirms on frame 3 (+40 ms << 2.0 s).
+    const uint64_t backstep = 108000001000ULL;
+    for (int i = 0; i < 4; ++i) {
+        sample(backstep + static_cast<uint64_t>(i) * 20000000ULL, i >= 2);
+    }
+    EXPECT_LT(sensor.last_valid_local_rx_monotonic_s.value() - before_backstep, 0.20);
+    EXPECT_EQ(sensor.local_clock_reset_count, 1u);
+    EXPECT_EQ(sensor.vrpn_clock_reset_count, 1u);
+    driver.stop();
+}
+
+TEST(ControllerIngress, NativePairRequiresCurrentEpochPoseAndPositionAfterOverlappingReset) {
+    SensorData sensor;
+    sensor.fcu_connected = true;
+    ControllerDriver driver(sensor);
+    const auto pose = [&](uint32_t ns, double x, double time) {
+        const auto result = ingestLocalPoseSample(sensor, 100, ns, time, x, 0, 1, 0, 0, 0, 1, time);
+        if (isPoseIngressAccepted(result)) driver.confirmPendingNativePv(time);
+        return result;
+    };
+    const auto pair = [&](uint32_t ns, double x, double time) {
+        driver.ingestPairedLocalPv({x, 0, 1}, Eigen::Vector3d::Zero(),
+                                   time, 100000000000ULL + ns, time, false);
+    };
+    const auto vel = [&](uint32_t ns, double vx, double time) {
+        driver.ingestNativeLocalVelocity({vx, 0, 0}, 100000000000ULL + ns, time);
+    };
+    vel(80000000, 1, 30.0);
+    vel(0, 0, 30.01);
+    vel(10000000, 0, 30.02);
+    vel(20000000, 0, 30.03);
+    ASSERT_EQ(pose(80000000, 5, 30.0), PoseIngressResult::AcceptedFresh);
+    ASSERT_EQ(pose(0, 0, 30.01), PoseIngressResult::AcceptedNonFreshStamp);
+    ASSERT_EQ(pose(10000000, 0, 30.02), PoseIngressResult::AcceptedNonFreshStamp);
+    ASSERT_EQ(pose(20000000, 0, 30.03), PoseIngressResult::AcceptedClockReset);
+    pair(70000000, 5, 30.04);
+    vel(70000000, 0, 30.045);
+    EXPECT_FALSE(sensor.paired_local_pv);
+    ASSERT_EQ(pose(70000000, 0, 30.05), PoseIngressResult::AcceptedFresh);
+    EXPECT_FALSE(sensor.paired_local_pv);
+    pair(70000000, 5, 30.06);
+    EXPECT_FALSE(sensor.paired_local_pv);
+    pair(71000000, 0.2, 30.07);
+    EXPECT_FALSE(sensor.paired_local_pv);
+    ASSERT_EQ(pose(71000000, 0.2, 30.08), PoseIngressResult::AcceptedFresh);
+    EXPECT_FALSE(sensor.paired_local_pv);
+    vel(71000000, 1, 30.085);
+    EXPECT_FALSE(sensor.paired_local_pv); // position matched, but velocity belonged to the old pair
+    driver.ingestPairedLocalPv({0.2, 0, 1}, {1, 0, 0}, 30.09, 100071000000ULL, 30.09);
+    ASSERT_TRUE(sensor.paired_local_pv);
+    EXPECT_DOUBLE_EQ(sensor.paired_local_pv->pair_receipt_monotonic_s, 30.09);
+    EXPECT_EQ(sensor.paired_local_pv->clock_generation, sensor.local_pv_generation);
+}
+
+TEST(ControllerIngress, NativeVelocityMissingOverlappingResetRecoversBeyondRetiredSourceWindow) {
+    SensorData sensor;
+    sensor.fcu_connected = true;
+    ControllerDriver driver(sensor);
+    const Eigen::Vector3d p(0, 0, 1);
+    const Eigen::Vector3d velocity(1, 0, 0);
+    const auto pose = [&](uint32_t ns, double t) {
+        const auto result = ingestLocalPoseSample(sensor, 100, ns, t, 0, 0, 1, 0, 0, 0, 1, t);
+        if (isPoseIngressAccepted(result)) driver.confirmPendingNativePv(t);
+        return result;
+    };
+    driver.ingestNativeLocalVelocity(velocity, 99950000000ULL, 29.98);
+    ASSERT_EQ(pose(80000000, 30.0), PoseIngressResult::AcceptedFresh);
+    ASSERT_EQ(pose(0, 30.01), PoseIngressResult::AcceptedNonFreshStamp);
+    ASSERT_EQ(pose(10000000, 30.02), PoseIngressResult::AcceptedNonFreshStamp);
+    ASSERT_EQ(pose(20000000, 30.03), PoseIngressResult::AcceptedClockReset);
+    // The independent velocity clock appears to advance across the outage.
+    // Matching data in the ambiguous source interval cannot authenticate this pair.
+    driver.ingestNativeLocalVelocity(velocity, 100070000000ULL, 30.06);
+    driver.ingestPairedLocalPv(p, velocity, 30.06, 100070000000ULL, 30.06);
+    ASSERT_EQ(pose(70000000, 30.07), PoseIngressResult::AcceptedFresh);
+    EXPECT_FALSE(sensor.paired_local_pv);
+    ASSERT_EQ(pose(210000000, 30.21), PoseIngressResult::AcceptedFresh);
+    driver.ingestPairedLocalPv(p, velocity, 30.21, 100210000000ULL, 30.21);
+    EXPECT_FALSE(sensor.paired_local_pv);
+    driver.ingestNativeLocalVelocity(velocity, 100210000000ULL, 30.22);
+    ASSERT_TRUE(sensor.paired_local_pv);
+    EXPECT_EQ(sensor.paired_local_pv->pair_stamp_ns, 100210000000ULL);
+    EXPECT_DOUBLE_EQ(sensor.paired_local_pv->pair_receipt_monotonic_s, 30.21);
+}
+
+TEST(ControllerConnection, DisconnectedReceiptsPreserveLastConnectedTimeAndRetirePairOnce) {
+    SensorData data;
+    ingestFcuConnection(data, true, 500.0, 10.0);
+    data.paired_local_pv = SensorData::LocalPv{Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(),
+                                              500.0, 120000000000ULL, 0, 10.0};
+    ingestFcuConnection(data, false, 505.0, 10.1);
+    EXPECT_FALSE(data.fcu_connected);
+    EXPECT_FALSE(data.paired_local_pv);
+    const uint64_t generation = data.local_pv_generation;
+    ingestFcuConnection(data, false, 450.0, 11.1);
+    ASSERT_TRUE(data.last_fcu_connected_rx_monotonic_s);
+    EXPECT_DOUBLE_EQ(*data.last_fcu_connected_rx_monotonic_s, 10.0);
+    EXPECT_DOUBLE_EQ(*data.last_fcu_connected_rx_s, 500.0);
+    EXPECT_EQ(data.fcu_disconnect_count, 1U);
+    EXPECT_EQ(data.local_pv_generation, generation);
+    ingestFcuConnection(data, true, 451.0, 11.2);
+    EXPECT_TRUE(data.fcu_connected);
+    EXPECT_TRUE(data.paired_local_pv_awaiting_fresh_pose);
+    EXPECT_DOUBLE_EQ(*data.last_fcu_connected_rx_monotonic_s, 11.2);
+}
+TEST(ControllerStatistics, SystemStepsCannotExpireLivePoseOrExtendFrozenFeedback) {
+    SensorData data;
+    ControllerDriver driver(data);
+    ControllerConfig cfg;
+    cfg.tracking_backend = TrackingBackend::PVA_PD;
+    driver.controller().setConfig(cfg);
+    driver.start(Time(1000.0), Time(30.0));
+    ingestFcuConnection(data, true, 1000.0, 30.0);
+    ASSERT_EQ(ingestLocalPoseSample(data, 800, 0, 1000.0, 0, 0, 1, 0, 0, 0, 1, 30.0),
+              PoseIngressResult::AcceptedFresh);
+    for (auto stream : {SensorStream::State, SensorStream::LocalPose, SensorStream::LocalVelocity}) {
+        driver.statistics().observe(stream, Time(1000.0), Time(30.0));
+    }
+    driver.ingestPairedLocalPv(Eigen::Vector3d(0, 0, 1), Eigen::Vector3d::Zero(),
+                               1000.0, 800000000000ULL, 30.0, true);
+    driver.update(Time(1030.0), Time(30.05));
+    ASSERT_TRUE(data.paired_local_pv);
+    EXPECT_TRUE(data.local_pos_stats.is_active);
+    EXPECT_TRUE(data.local_velocity_stats.is_active);
+    EXPECT_TRUE(data.state_stats.is_active);
+    EXPECT_EQ(data.local_pos_stats.last_message_time, Time(1000.0));
+    EXPECT_NEAR(sensor_checks::livenessDeadline(data, 1030.0, 1000.0, 30.0, 2.0), 1031.95, 1e-10);
+
+    // Wall time goes backwards with no new source stamps. The pair still expires on its TTL.
+    const auto generation = data.local_pv_generation;
+    driver.update(Time(970.0), Time(30.16));
+    EXPECT_FALSE(data.paired_local_pv);
+    EXPECT_GT(data.local_pv_generation, generation);
+    EXPECT_TRUE(data.local_pos_stats.is_active);
+    const auto wake = driver.nextWake(true);
+    ASSERT_TRUE(wake);
+    EXPECT_GT(*wake, Time(970.0).toNSec());
+    EXPECT_LE(*wake, Time(970.1).toNSec());
+
+    const auto timeout_generation = data.local_pv_generation;
+    ASSERT_EQ(ingestLocalPoseSample(data, 800, 0, 970.1, 0, 0, 1, 0, 0, 0, 1, 31.9),
+              PoseIngressResult::AcceptedNonFreshStamp);
+    driver.update(Time(970.2), Time(32.0));
+    EXPECT_TRUE(data.local_pos_stats.is_active);
+    ASSERT_TRUE(driver.nextWake(true));
+    EXPECT_GT(*driver.nextWake(true), Time(970.2).toNSec());
+    driver.update(Time(970, 200000001), Time(32, 1));
+    EXPECT_FALSE(data.local_pos_stats.is_active);
+    EXPECT_TRUE(data.paired_local_pv_awaiting_fresh_pose);
+    EXPECT_GT(data.local_pv_generation, timeout_generation);
+    driver.ingestPairedLocalPv(Eigen::Vector3d(0, 0, 1), Eigen::Vector3d::Zero(),
+                               970.2, 800000000001ULL, 32.0);
+    EXPECT_FALSE(data.paired_local_pv);
+    driver.stop();
+}
 TEST(ControllerStatistics, OriginalWindowJitterAndSingleMessageHeartbeat) {
     SensorData data; SensorStatistics statistics(data); statistics.start(Time(100.0));
     statistics.observe(SensorStream::State, Time(100.01));
@@ -67,6 +315,7 @@ TEST(ControllerClock, PausedAndSlowTakeoffUsesUpdateTimeForRequestsAndTimeout) {
     ControllerConfig config;
     config.tracking_backend = TrackingBackend::PX4_LOCAL;
     controller.setConfig(config);
+    test::receiveGroundBackendInputs(data, 100.0);
     controller.update(100.0);
     ASSERT_EQ(controller.flightState(), FlightState::Ready);
     ASSERT_TRUE(controller.postCommand(FlightCommand::Takeoff, 100.0));
@@ -148,6 +397,7 @@ TEST(TakeoffAscending, AltitudeConfirmationIsTwoSidedAroundTarget) {
         for (int i = 0; i < frames; ++i) {
             // A fresh pose sample every frame, as the ROS input producer delivers it.
             data.local_pos_stats.is_new = data.vrpn_pose_stats.is_new = true;
+            test::receiveGroundBackendInputs(data, now + 0.01);
             controller.update(now += 0.01);
             data.local_pos_stats.is_new = data.vrpn_pose_stats.is_new = false;
             data.uav_state_estimate_stats.is_new = data.state_stats.is_new = false;

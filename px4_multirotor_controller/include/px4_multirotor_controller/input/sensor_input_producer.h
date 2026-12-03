@@ -17,8 +17,10 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <deque>
 
 #include "px4_multirotor_controller/driver/sensor_statistics.h"
+#include "px4_multirotor_controller/input/sensor_receipt_queue.h"
 
 namespace px4_multirotor_controller {
 
@@ -43,18 +45,25 @@ class SensorInputProducer {
 
    private:
     void stateEstimateCallback(const rigid_state_estimator_msgs::RigidStateEstimate::ConstPtr& msg);
-    void localPosCallback(const geometry_msgs::PoseStamped::ConstPtr& msg);
+    void localPosCallback(const geometry_msgs::PoseStamped::ConstPtr& msg, const SensorReceiptQueue::Receipt& times);
     void velocityCallback(const geometry_msgs::TwistStamped::ConstPtr& msg);
+    struct PairHalf {
+        boost::shared_ptr<const void> message;
+        Time receipt, liveness;
+        uint64_t generation;
+    };
+    void rememberHalf(std::deque<PairHalf>& halves, const boost::shared_ptr<const void>& message,
+                      const Time& receipt, const Time& liveness);
     void localPvCallback(const geometry_msgs::PoseStamped::ConstPtr& position,
                          const geometry_msgs::TwistStamped::ConstPtr& velocity);
-    void imuCallback(const sensor_msgs::Imu::ConstPtr& msg);
-    void targetAttitudeCallback(const mavros_msgs::AttitudeTarget::ConstPtr& msg);
+    bool imuCallback(const sensor_msgs::Imu::ConstPtr& msg, const Time& receipt, const Time& liveness);
     void stateCallback(const mavros_msgs::State::ConstPtr& msg);
     void batteryCallback(const sensor_msgs::BatteryState::ConstPtr& msg);
-    void vrpnPoseCallback(const geometry_msgs::PoseStamped::ConstPtr& msg);
+    void vrpnPoseCallback(const geometry_msgs::PoseStamped::ConstPtr& msg, const SensorReceiptQueue::Receipt& times);
 
     ControllerDriver* driver_{nullptr};
-    ros::NodeHandle& nh_;
+    SensorReceiptQueue receipt_queue_;
+    ros::NodeHandle nh_;
     SensorData& sensor_data_;
     ros1_utils::PositionQualityStats& vrpn_quality_stats_;
     uint32_t queue_size_{5};
@@ -67,6 +76,7 @@ class SensorInputProducer {
     std::unique_ptr<message_filters::Subscriber<geometry_msgs::PoseStamped>> paired_position_;
     std::unique_ptr<message_filters::Subscriber<geometry_msgs::TwistStamped>> paired_velocity_;
     std::unique_ptr<message_filters::Synchronizer<LocalPvPolicy>> local_pv_sync_;
+    std::deque<PairHalf> pose_halves_, velocity_halves_;
     ros1_utils::PositionQualityDetector vrpn_quality_detector_;
     std::string state_estimate_topic_{"alg/state_estimator/state"};
     std::string vrpn_pose_topic_{"pose"};

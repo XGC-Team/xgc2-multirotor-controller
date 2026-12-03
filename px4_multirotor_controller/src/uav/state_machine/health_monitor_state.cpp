@@ -7,19 +7,114 @@
 #include <vector>
 
 #include "px4_multirotor_controller/common/controller_clock.h"
+#include "px4_multirotor_controller/common/heading.h"
 #include "px4_multirotor_controller/common/sensor_checks.h"
 #include "px4_multirotor_controller/drone_controller.h"
 
 namespace px4_multirotor_controller {
 namespace {
 
-constexpr uint64_t kClockBackstepResetNs = 5000000000ULL;
-constexpr uint64_t kClockForwardResetNs = 60000000000ULL;
-constexpr double kMaxRealTimeForClockResetS = 5.0;
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kMaxMocapAngularVelRadPerSec = 250.0 * kPi / 180.0;
-constexpr double kMocapAttitudeMarginRad = 25.0 * kPi / 180.0;
 constexpr double kErrorLogMinIntervalS = 1.0;
+constexpr double kMocapQuarantineS = 0.150;
+constexpr double kFcuStateTimeoutS = 2.5;
+
+double elapsedLivenessS(const SensorData& sd, const std::optional<double>& monotonic_rx_s,
+                        const std::optional<double>& domain_rx_s, double now_domain_s) {
+    if (std::isfinite(sd.current_monotonic_s) && sd.current_monotonic_s > 0.0 &&
+        monotonic_rx_s && std::isfinite(*monotonic_rx_s) && *monotonic_rx_s > 0.0) {
+        return std::max(0.0, sd.current_monotonic_s - *monotonic_rx_s);
+    }
+    if (domain_rx_s && std::isfinite(*domain_rx_s)) {
+        return std::max(0.0, now_domain_s - *domain_rx_s);
+    }
+    return 0.0;
+}
+
+bool hasElapsedLivenessAtLeast(const SensorData& sd, const std::optional<double>& monotonic_rx_s,
+                               const std::optional<double>& domain_rx_s, double now_domain_s,
+                               double threshold_s, bool strict_gt) {
+    if (std::isfinite(sd.current_monotonic_s) && sd.current_monotonic_s > 0.0 &&
+        monotonic_rx_s && std::isfinite(*monotonic_rx_s) && *monotonic_rx_s > 0.0) {
+        const double elapsed = sd.current_monotonic_s - *monotonic_rx_s;
+        return strict_gt ? (elapsed > threshold_s) : (elapsed >= threshold_s);
+    }
+    if (domain_rx_s && std::isfinite(*domain_rx_s)) {
+        const double elapsed = now_domain_s - *domain_rx_s;
+        return strict_gt ? (elapsed > threshold_s) : (elapsed >= threshold_s);
+    }
+    return false;
+}
+
+double quaternionYawRad(double qx, double qy, double qz, double qw) {
+    const double norm = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+    if (!std::isfinite(norm) || norm <= 1.0e-12) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    const double x = qx / norm;
+    const double y = qy / norm;
+    const double z = qz / norm;
+    const double w = qw / norm;
+    return std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
+}
+
+double shortestAngularDistanceRad(double a, double b) {
+    if (!std::isfinite(a) || !std::isfinite(b)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    double diff = std::fmod(a - b + kPi, 2.0 * kPi);
+    if (diff < 0.0) {
+        diff += 2.0 * kPi;
+    }
+    return std::abs(diff - kPi);
+}
+
+void slerpQuaternion(double ax, double ay, double az, double aw,
+                     double bx, double by, double bz, double bw,
+                     double alpha,
+                     double& ox, double& oy, double& oz, double& ow) {
+    const double na = std::sqrt(ax * ax + ay * ay + az * az + aw * aw);
+    const double nb = std::sqrt(bx * bx + by * by + bz * bz + bw * bw);
+    if (na <= 1.0e-12 || nb <= 1.0e-12) {
+        ox = ax;
+        oy = ay;
+        oz = az;
+        ow = aw;
+        return;
+    }
+    ax /= na;
+    ay /= na;
+    az /= na;
+    aw /= na;
+    bx /= nb;
+    by /= nb;
+    bz /= nb;
+    bw /= nb;
+    double dot = ax * bx + ay * by + az * bz + aw * bw;
+    if (dot < 0.0) {
+        dot = -dot;
+        bx = -bx;
+        by = -by;
+        bz = -bz;
+        bw = -bw;
+    }
+    dot = std::clamp(dot, 0.0, 1.0);
+    if (dot > 0.9995) {
+        ox = ax + alpha * (bx - ax);
+        oy = ay + alpha * (by - ay);
+        oz = az + alpha * (bz - az);
+        ow = aw + alpha * (bw - aw);
+        return;
+    }
+    const double theta = std::acos(dot);
+    const double sin_theta = std::sin(theta);
+    const double w0 = std::sin((1.0 - alpha) * theta) / sin_theta;
+    const double w1 = std::sin(alpha * theta) / sin_theta;
+    ox = w0 * ax + w1 * bx;
+    oy = w0 * ay + w1 * by;
+    oz = w0 * az + w1 * bz;
+    ow = w0 * aw + w1 * bw;
+}
 
 void collectNewSamples(const SensorData::PoseRing& ring, uint64_t& last_seq,
                        std::vector<SensorData::PoseSample>& out) {
@@ -62,13 +157,138 @@ bool HealthMonitorState::isPoseTimedOut() const {
     const auto& sd = controller_.getSensorData();
     const auto& cfg = controller_.getConfig().safety;
     const double now = controller_.getCurrentTime();
-    if (sd.last_valid_local_rx_s && (now - *sd.last_valid_local_rx_s) >= cfg.pose_stale_timeout_s) {
+    if (hasElapsedLivenessAtLeast(sd, sd.last_valid_local_rx_monotonic_s, sd.last_valid_local_rx_s,
+                                  now, cfg.pose_stale_timeout_s, true)) {
         return true;
     }
-    if (sd.last_valid_vrpn_rx_s && (now - *sd.last_valid_vrpn_rx_s) >= cfg.pose_stale_timeout_s) {
+    if (hasElapsedLivenessAtLeast(sd, sd.last_valid_vrpn_rx_monotonic_s, sd.last_valid_vrpn_rx_s,
+                                  now, cfg.pose_stale_timeout_s, true)) {
         return true;
     }
     return false;
+}
+
+bool HealthMonitorState::isFcuStateTimedOut() const {
+    const auto& sd = controller_.getSensorData();
+    const double now = controller_.getCurrentTime();
+    if (!sd.fcu_connected || !sd.state_stats.is_active) {
+        return true;
+    }
+    if (hasElapsedLivenessAtLeast(sd, sd.last_fcu_connected_rx_monotonic_s,
+                                  sd.last_fcu_connected_rx_s, now, kFcuStateTimeoutS, true)) {
+        return true;
+    }
+    return false;
+}
+
+bool HealthMonitorState::isPairedLocalPvFresh() const {
+    const auto& sd = controller_.getSensorData();
+    const auto& cfg = controller_.getConfig().safety;
+    return sensor_checks::isPairedLocalPvFresh(sd, controller_.getCurrentTime(),
+                                               cfg.paired_local_pv_timeout_s);
+}
+
+bool HealthMonitorState::isAlignedPoseConsistentAndFresh() const {
+    const auto& sd = controller_.getSensorData();
+    const auto config = controller_.getConfig();
+    const auto& cfg = config.safety;
+    double optical_yaw, local_yaw;
+    if (!tryQuaternionToYaw(sd.vrpn_qx, sd.vrpn_qy, sd.vrpn_qz, sd.vrpn_qw, optical_yaw) ||
+        !tryQuaternionToYaw(sd.local_qx, sd.local_qy, sd.local_qz, sd.local_qw, local_yaw))
+        return false;
+    if (!groundAdmissionRemaining()) return false;
+    const bool stamped = config.pose_source == "physical" ||
+                         sd.requires_calibrated_imu || sd.last_valid_local_stamp_ns || sd.last_valid_vrpn_stamp_ns ||
+                         cfg.localization_delay_s > 0.0;
+    if (stamped) {
+        if (!position_distance_.available || !position_distance_.headings_observable ||
+            position_distance_.exceeded || position_distance_.yaw_exceeded ||
+            !sd.last_valid_local_stamp_ns || !sd.last_valid_vrpn_stamp_ns ||
+            *sd.last_valid_local_stamp_ns < position_distance_.local_target_ns ||
+            *sd.last_valid_vrpn_stamp_ns < position_distance_.local_target_ns) return false;
+        // The latest optical observation has a bracket. Reject a frozen optical
+        // clock too, even if the local clock continues and receipts are fresh.
+        const double lag = static_cast<double>(*sd.last_valid_local_stamp_ns -
+                                               position_distance_.local_target_ns) * 1e-9;
+        if (lag > cfg.localization_delay_s + cfg.max_pairing_gap_s + 1e-9) return false;
+        if (position_distance_.optical_seq == sd.vrpn_pose_seq &&
+            position_distance_.local_bracket_end_seq == sd.local_pose_seq) return true;
+
+        // A faster optical stream can have one local sampling interval awaiting
+        // its right endpoint. Keep the verified source-time bracket, but grant
+        // this bounded tail only while the new observations also agree. A stuck
+        // or slowly advancing local clock cannot extend the source-time budget.
+        const double uncovered_s = static_cast<double>(*sd.last_valid_vrpn_stamp_ns -
+            position_distance_.local_target_ns) * 1e-9 - cfg.localization_delay_s;
+        if (uncovered_s < -1e-9 || uncovered_s > cfg.max_pairing_gap_s + 1e-9) return false;
+    }
+    const double pos_err =
+        std::hypot(sd.vrpn_x - sd.local_x, sd.vrpn_y - sd.local_y, sd.vrpn_z - sd.local_z);
+    return std::isfinite(pos_err) && pos_err <= cfg.max_aligned_position_error_m &&
+           shortestAngularDistanceRad(optical_yaw, local_yaw) <= cfg.max_aligned_yaw_error_rad;
+}
+
+std::optional<double> HealthMonitorState::groundAdmissionRemaining() const {
+    const auto& sd = controller_.getSensorData();
+    const auto config = controller_.getConfig();
+    const auto& cfg = config.safety;
+    const double now = controller_.getCurrentTime();
+    // Bound ground admission and ARM leases to the configured pose staleness
+    // timeout (or wider if localization_delay_s + 2 * max_pairing_gap_s exceeds it),
+    // preventing false 200 ms lease expiry under CPU scheduling jitter.
+    const double alignment_window =
+        std::max(cfg.pose_stale_timeout_s, cfg.localization_delay_s + 2.0 * cfg.max_pairing_gap_s);
+    double remaining = alignment_window;
+    const bool steady = sd.current_monotonic_s > 0.0;
+    const auto restrict_elapsed = [&](double age, double window) {
+        if (!std::isfinite(age) || age < -1e-6) remaining = -1.0;
+        else remaining = std::min(remaining, window - std::max(0.0, age));
+    };
+    const auto restrict_age = [&](const std::optional<double>& mono,
+                                  const std::optional<double>& domain, double window) {
+        if (steady && mono) restrict_elapsed(sd.current_monotonic_s - *mono, window);
+        else if (domain) restrict_elapsed(now - *domain, window);
+        else remaining = -1.0;
+    };
+    // Activity is recomputed at 1 Hz. A lease ends at the actual expiry
+    // of the oldest required observation even between activity updates.
+    const auto restrict_topic = [&](const SensorData::TopicStats& stats, double window) {
+        if (config.pose_source == "physical" && steady && stats.last_liveness_time.isZero()) {
+            remaining = -1.0;
+            return;
+        }
+        restrict_elapsed(steady ? sd.current_monotonic_s - stats.last_liveness_time.toSec()
+                                : now - stats.last_message_time.toSec(), window);
+    };
+    if (trackingUsesFusedEstimate(config.tracking_backend) &&
+        sd.feedback_source == FeedbackSource::RIGID_ESTIMATE) {
+        restrict_topic(sd.uav_state_estimate_stats, kSensorHeartbeatTimeoutS);
+    } else {
+        restrict_topic(sd.local_velocity_stats, kSensorHeartbeatTimeoutS);
+        restrict_topic(sd.imu_stats, kSensorHeartbeatTimeoutS);
+    }
+    if (sd.last_valid_local_stamp_ns || sd.last_valid_vrpn_stamp_ns || cfg.localization_delay_s > 0.0) {
+        if (!position_distance_.available) return {};
+        restrict_age(position_distance_.oldest_receipt_monotonic_s,
+                     position_distance_.oldest_receipt_s, alignment_window);
+    }
+    if (sd.last_valid_local_rx_s || sd.last_valid_local_rx_monotonic_s)
+        restrict_age(sd.last_valid_local_rx_monotonic_s, sd.last_valid_local_rx_s, cfg.pose_stale_timeout_s);
+    else
+        restrict_topic(sd.local_pos_stats, cfg.pose_stale_timeout_s);
+    if (sd.last_valid_vrpn_rx_s || sd.last_valid_vrpn_rx_monotonic_s)
+        restrict_age(sd.last_valid_vrpn_rx_monotonic_s, sd.last_valid_vrpn_rx_s, cfg.pose_stale_timeout_s);
+    else
+        restrict_topic(sd.vrpn_pose_stats, cfg.pose_stale_timeout_s);
+    if (sd.last_fcu_connected_rx_s || sd.last_fcu_connected_rx_monotonic_s)
+        restrict_age(sd.last_fcu_connected_rx_monotonic_s, sd.last_fcu_connected_rx_s, kFcuStateTimeoutS);
+    else if (config.pose_source == "physical")
+        return {};
+    else
+        restrict_topic(sd.state_stats, kFcuStateTimeoutS);
+    if (sd.requires_calibrated_imu)
+        restrict_age(sd.calibrated_imu_monotonic_s, sd.calibrated_imu_rx_s, cfg.timeout_imu);
+    return remaining > 0.0 ? std::optional<double>(remaining) : std::nullopt;
 }
 
 bool HealthMonitorState::isLocalPositionFaulted() const {
@@ -79,13 +299,23 @@ bool HealthMonitorState::isLocalPositionFaulted() const {
         sd.local_pose_invalid || !sd.local_pos_stats.is_active) {
         return true;
     }
-    if (sd.last_valid_local_rx_s && (now - *sd.last_valid_local_rx_s) >= cfg.pose_stale_timeout_s) {
+    if (hasElapsedLivenessAtLeast(sd, sd.last_valid_local_rx_monotonic_s, sd.last_valid_local_rx_s,
+                                  now, cfg.pose_stale_timeout_s, true)) {
         return true;
     }
     return false;
 }
 
+bool HealthMonitorState::isCalibratedImuFresh() const {
+    const auto& sd = controller_.getSensorData();
+    if (!sd.requires_calibrated_imu) return true;
+    return sd.calibrated_imu_rx_s && sd.mavros_inertial_valid && !hasElapsedLivenessAtLeast(
+        sd, sd.calibrated_imu_monotonic_s, sd.calibrated_imu_rx_s,
+        controller_.getCurrentTime(), controller_.getConfig().safety.timeout_imu, false);
+}
+
 void HealthMonitorState::resetSafetyLatches() {
+    aligned_breach_since_s_.reset();
     const auto& sd = controller_.getSensorData();
     safety_state_.geofence_violated = false;
     safety_state_.mocap_gross_bounds_violated = false;
@@ -93,13 +323,21 @@ void HealthMonitorState::resetSafetyLatches() {
     safety_state_.local_pose_faulted = false;
     safety_state_.velocity_xy_exceeded = false;
     safety_state_.velocity_z_exceeded = false;
-    safety_state_.was_vrpn_pose_invalid = sd.vrpn_pose_invalid;
-    safety_state_.was_local_pose_invalid = sd.local_pose_invalid;
-    safety_state_.last_seen_vrpn_invalid_count = sd.vrpn_pose_invalid_count;
-    safety_state_.last_seen_local_invalid_count = sd.local_pose_invalid_count;
+    safety_state_.last_seen_fcu_disconnect_count = sd.fcu_disconnect_count;
+    aligned_error_streak_ = 0;
+    aligned_error_last_s_ = -1.0;
     last_error_event_id_ = 0;
     last_error_log_s_ = -1.0e9;
     last_safety_trigger_ = SafetyTriggerEvidence{};
+}
+
+uint64_t HealthMonitorState::mocapStampAnomalyCount() const {
+    return vrpn_tracker_.stamp_anomaly_count + controller_.getSensorData().vrpn_stamp_anomaly_count;
+}
+
+uint64_t HealthMonitorState::localStampAnomalyCount() const {
+    return local_tracker_.stamp_anomaly_count +
+           controller_.getSensorData().local_stamp_anomaly_count;
 }
 
 std::optional<double> HealthMonitorState::nextWake() const {
@@ -114,18 +352,47 @@ std::optional<double> HealthMonitorState::nextWake() const {
             due = *candidate;
         }
     };
+    const auto phase = controller_.flightState();
+    if (phase == FlightState::Ready || phase == FlightState::TakeoffArmRequest) {
+        if (const auto remaining = groundAdmissionRemaining())
+            include(controllerStrictDueAt(controller_.getCurrentTime(), *remaining));
+    }
     if (!safety_state_.state_estimate_unusable &&
         safety_state_.state_estimate_unusable_since >= 0.0) {
-        include(controllerDueAt(safety_state_.state_estimate_unusable_since,
-                                cfg.state_estimate_unusable_trip_delay));
+        const double now = controller_.getCurrentTime();
+        const double mono = sd.current_monotonic_s > 0.0 ? sd.current_monotonic_s : now;
+        include(controllerStrictDueAt(now, std::max(0.0, safety_state_.state_estimate_unusable_since +
+                std::max(cfg.pose_stale_timeout_s, cfg.state_estimate_unusable_trip_delay) - mono)));
     }
     if (sd.last_valid_local_rx_s && safety_state_.was_local_pos_active &&
         !safety_state_.local_pose_timed_out) {
-        include(controllerDueAt(*sd.last_valid_local_rx_s, cfg.pose_stale_timeout_s));
+        include(sensor_checks::livenessDeadline(sd, controller_.getCurrentTime(),
+            *sd.last_valid_local_rx_s, sd.last_valid_local_rx_monotonic_s.value_or(0.0),
+            cfg.pose_stale_timeout_s, true));
     }
     if (sd.last_valid_vrpn_rx_s && safety_state_.was_vrpn_pose_active &&
         !safety_state_.vrpn_pose_timed_out) {
-        include(controllerDueAt(*sd.last_valid_vrpn_rx_s, cfg.pose_stale_timeout_s));
+        include(sensor_checks::livenessDeadline(sd, controller_.getCurrentTime(),
+            *sd.last_valid_vrpn_rx_s, sd.last_valid_vrpn_rx_monotonic_s.value_or(0.0),
+            cfg.pose_stale_timeout_s, true));
+    }
+    if (sd.requires_calibrated_imu && sd.calibrated_imu_rx_s && safety_state_.was_imu_active) {
+        const auto state = controller_.flightState();
+        const bool ground = state == FlightState::SelfCheck || state == FlightState::Ready;
+        include(sensor_checks::livenessDeadline(sd, controller_.getCurrentTime(), *sd.calibrated_imu_rx_s,
+            sd.calibrated_imu_monotonic_s.value_or(0.0),
+            ground ? cfg.timeout_imu : std::max(cfg.timeout_imu, cfg.pose_stale_timeout_s), !ground));
+    }
+    if (sd.last_fcu_connected_rx_s && safety_state_.was_state_active) {
+        include(sensor_checks::livenessDeadline(sd, controller_.getCurrentTime(),
+            *sd.last_fcu_connected_rx_s, sd.last_fcu_connected_rx_monotonic_s.value_or(0.0),
+            kFcuStateTimeoutS, true));
+    }
+    if (usesPairedPvaTracking(controller_.getConfig().tracking_backend) &&
+        sd.paired_local_pv.has_value() && isPairedLocalPvFresh()) {
+        include(sensor_checks::livenessDeadline(sd, controller_.getCurrentTime(),
+            sd.paired_local_pv->rx_s, sd.paired_local_pv->pair_receipt_monotonic_s,
+            cfg.paired_local_pv_timeout_s, true));
     }
     return due;
 }
@@ -171,12 +438,14 @@ void HealthMonitorState::emitSafetySignal(FlightSignal signal, const char* reaso
 
 bool HealthMonitorState::evaluatePoseSampleSafety(
     const SensorData::PoseSample& sample, PoseStreamTracker& tracker, bool& gross_violated_latch,
-    FlightSignal gross_signal, const char* gross_reason, FlightSignal jump_signal,
-    const char* pos_jump_reason, const char* att_jump_reason, bool clear_pairing_on_reset,
+    FlightSignal gross_signal, const char* gross_reason, bool clear_pairing_on_reset,
     bool mark_local_fault) {
     const auto& cfg = controller_.getConfig().safety;
 
-    if (cfg.mocap_gross_bounds.outside(sample.x, sample.y, sample.z)) {
+    const auto& sd = controller_.getSensorData();
+    if (cfg.mocap_gross_bounds.outside(sample.x, sample.y, sample.z) &&
+        (mark_local_fault || (!isLocalPositionFaulted() &&
+         cfg.mocap_gross_bounds.outside(sd.local_x, sd.local_y, sd.local_z)))) {
         const double violation =
             worldBoundsOvershoot(cfg.mocap_gross_bounds, sample.x, sample.y, sample.z);
         if (!gross_violated_latch) {
@@ -187,46 +456,15 @@ bool HealthMonitorState::evaluatePoseSampleSafety(
         gross_violated_latch = false;
     }
 
-    auto evaluate_jump = [&](double dt_s) {
-        if (dt_s <= 0.0 || dt_s > cfg.pose_stale_timeout_s) {
-            return;
+    const auto elapsed_rx_s = [](const SensorData::PoseSample& cur,
+                                 const SensorData::PoseSample& prev) {
+        if (cur.monotonic_rx_s > 0.0 && prev.monotonic_rx_s > 0.0) {
+            return cur.monotonic_rx_s - prev.monotonic_rx_s;
         }
-        const auto& prev = *tracker.prev_valid;
-        const double max_axis = std::max(
-            {std::abs(sample.x - prev.x), std::abs(sample.y - prev.y), std::abs(sample.z - prev.z)});
-        const double pos_limit = 1.0 + 6.0 * dt_s;
-        if (max_axis > pos_limit) {
-            emitSafetySignal(jump_signal, pos_jump_reason, max_axis, pos_limit, dt_s,
-                             mark_local_fault);
-            return;
-        }
-        const double norm1 = std::sqrt(prev.qx * prev.qx + prev.qy * prev.qy + prev.qz * prev.qz +
-                                       prev.qw * prev.qw);
-        const double norm2 =
-            std::sqrt(sample.qx * sample.qx + sample.qy * sample.qy + sample.qz * sample.qz +
-                      sample.qw * sample.qw);
-        if (norm1 > 1.0e-12 && norm2 > 1.0e-12) {
-            const double dot = (prev.qx * sample.qx + prev.qy * sample.qy + prev.qz * sample.qz +
-                                prev.qw * sample.qw) /
-                               (norm1 * norm2);
-            const double dtheta = 2.0 * std::acos(std::clamp(std::abs(dot), 0.0, 1.0));
-            const double att_limit = std::min(
-                kPi, std::max(kPi / 3.0,
-                              kMocapAttitudeMarginRad + kMaxMocapAngularVelRadPerSec * dt_s));
-            if (dtheta > att_limit) {
-                emitSafetySignal(jump_signal, att_jump_reason, dtheta, att_limit, dt_s,
-                                 mark_local_fault);
-            }
-        }
+        return cur.rx_s - prev.rx_s;
     };
 
-    bool stamp_regressed = false;
-    if (!tracker.prev_valid) {
-        tracker.prev_valid = sample;
-    } else if (tracker.prev_valid->has_header_stamp != sample.has_header_stamp) {
-        // Clock domain mismatch (stamped vs unstamped): never mix stamp_s and rx_s.
-        ++tracker.stamp_anomaly_count;
-        tracker.prev_valid = sample;
+    const auto reset_pairing = [&]() {
         if (clear_pairing_on_reset) {
             pending_vrpn_.clear();
             tracker.last_pairing_stamp_ns.reset();
@@ -236,51 +474,34 @@ bool HealthMonitorState::evaluatePoseSampleSafety(
             pending_vrpn_.clear();
             position_distance_ = PositionDistance{};
         }
+        aligned_breach_since_s_.reset();
+        aligned_error_streak_ = 0;
+        aligned_error_last_s_ = -1.0;
+    };
+
+    bool stamp_regressed = false;
+    if (sample.clock_reset) {
+        tracker.prev_valid = sample;
+        reset_pairing();
+    } else if (!tracker.prev_valid) {
+        tracker.prev_valid = sample;
+    } else if (tracker.prev_valid->has_header_stamp != sample.has_header_stamp) {
+        // Clock domain mismatch (stamped vs unstamped): never mix stamp_s and rx_s.
+        ++tracker.stamp_anomaly_count;
+        tracker.prev_valid = sample;
+        reset_pairing();
     } else if (sample.has_header_stamp) {
-        const auto& prev = *tracker.prev_valid;
-        if (sample.stamp_ns <= prev.stamp_ns) {
-            const uint64_t backstep_ns = prev.stamp_ns - sample.stamp_ns;
-            if (backstep_ns > kClockBackstepResetNs && (sample.rx_s - prev.rx_s) >= 0.0) {
-                tracker.prev_valid = sample;
-                if (clear_pairing_on_reset) {
-                    pending_vrpn_.clear();
-                    tracker.last_pairing_stamp_ns.reset();
-                    position_distance_ = PositionDistance{};
-                } else {
-                    local_history_.clear();
-                    pending_vrpn_.clear();
-                    position_distance_ = PositionDistance{};
-                }
-            } else {
-                ++tracker.stamp_anomaly_count;
-                stamp_regressed = true;
-            }
+        if (sample.stamp_ns <= tracker.prev_valid->stamp_ns) {
+            ++tracker.stamp_anomaly_count;
+            stamp_regressed = true;
         } else {
-            const uint64_t forward_ns = sample.stamp_ns - prev.stamp_ns;
-            const double dt = static_cast<double>(forward_ns) * 1e-9;
-            if (forward_ns > kClockForwardResetNs &&
-                (sample.rx_s - prev.rx_s) < kMaxRealTimeForClockResetS) {
-                tracker.prev_valid = sample;
-                if (clear_pairing_on_reset) {
-                    pending_vrpn_.clear();
-                    tracker.last_pairing_stamp_ns.reset();
-                    position_distance_ = PositionDistance{};
-                } else {
-                    local_history_.clear();
-                    pending_vrpn_.clear();
-                    position_distance_ = PositionDistance{};
-                }
-            } else {
-                evaluate_jump(dt);
-                tracker.prev_valid = sample;
-            }
+            tracker.prev_valid = sample;
         }
     } else {
-        const double dt = sample.rx_s - tracker.prev_valid->rx_s;
+        const double dt = elapsed_rx_s(sample, *tracker.prev_valid);
         if (dt <= 0.0) {
             ++tracker.stamp_anomaly_count;
         } else {
-            evaluate_jump(dt);
             tracker.prev_valid = sample;
         }
     }
@@ -299,8 +520,7 @@ void HealthMonitorState::onTick() {
     for (const auto& s : new_local) {
         const bool regressed = evaluatePoseSampleSafety(
             s, local_tracker_, ss.local_gross_bounds_violated, FlightSignal::LocalGrossBounds,
-            "local_gross_bounds", FlightSignal::LocalJump, "local_position_jump",
-            "local_attitude_jump", false, true);
+            "local_gross_bounds", false, true);
         if (!s.has_header_stamp || regressed) {
             if (!s.has_header_stamp) {
                 ++local_tracker_.stamp_anomaly_count;
@@ -323,20 +543,15 @@ void HealthMonitorState::onTick() {
     for (const auto& v : new_vrpn) {
         const bool regressed = evaluatePoseSampleSafety(
             v, vrpn_tracker_, ss.mocap_gross_bounds_violated, FlightSignal::MocapGrossBounds,
-            "mocap_gross_bounds", FlightSignal::VrpnJump, "vrpn_position_jump",
-            "vrpn_attitude_jump", true, false);
+            "mocap_gross_bounds", true, false);
         if (!v.has_header_stamp) {
-            position_distance_.metres = std::numeric_limits<double>::quiet_NaN();
-            position_distance_.available = false;
-            position_distance_.exceeded = false;
+            position_distance_ = PositionDistance{};
             continue;
         }
         if (regressed ||
             (vrpn_tracker_.last_pairing_stamp_ns &&
              v.stamp_ns <= *vrpn_tracker_.last_pairing_stamp_ns)) {
-            position_distance_.metres = std::numeric_limits<double>::quiet_NaN();
-            position_distance_.available = false;
-            position_distance_.exceeded = false;
+            position_distance_ = PositionDistance{};
             continue;
         }
         vrpn_tracker_.last_pairing_stamp_ns = v.stamp_ns;
@@ -352,22 +567,20 @@ void HealthMonitorState::onTick() {
     const int64_t max_gap_ns =
         static_cast<int64_t>(std::llround(std::max(0.0, cfg.max_pairing_gap_s) * 1e9));
     bool aligned_error_tripped = false;
-    double aligned_error_measured = 0.0;
+    bool aligned_pos_tripped = false;
+    double aligned_pos_measured = 0.0;
+    double aligned_yaw_measured = 0.0;
 
     while (!pending_vrpn_.empty()) {
         const auto& item = pending_vrpn_.front();
         if (item.t_target_ns < 0) {
-            position_distance_.metres = std::numeric_limits<double>::quiet_NaN();
-            position_distance_.available = false;
-            position_distance_.exceeded = false;
+            position_distance_ = PositionDistance{};
             pending_vrpn_.pop_front();
             continue;
         }
         if (local_history_.empty()) {
             if ((now - item.sample.rx_s) > cfg.pose_stale_timeout_s || pending_vrpn_.size() > 32) {
-                position_distance_.metres = std::numeric_limits<double>::quiet_NaN();
-                position_distance_.available = false;
-                position_distance_.exceeded = false;
+                position_distance_ = PositionDistance{};
                 pending_vrpn_.pop_front();
                 continue;
             }
@@ -376,17 +589,13 @@ void HealthMonitorState::onTick() {
         const int64_t oldest_ns = static_cast<int64_t>(local_history_.front().stamp_ns);
         const int64_t newest_ns = static_cast<int64_t>(local_history_.back().stamp_ns);
         if (item.t_target_ns < oldest_ns) {
-            position_distance_.metres = std::numeric_limits<double>::quiet_NaN();
-            position_distance_.available = false;
-            position_distance_.exceeded = false;
+            position_distance_ = PositionDistance{};
             pending_vrpn_.pop_front();
             continue;
         }
         if (item.t_target_ns > newest_ns) {
             if ((now - item.sample.rx_s) > cfg.pose_stale_timeout_s || pending_vrpn_.size() > 32) {
-                position_distance_.metres = std::numeric_limits<double>::quiet_NaN();
-                position_distance_.available = false;
-                position_distance_.exceeded = false;
+                position_distance_ = PositionDistance{};
                 pending_vrpn_.pop_front();
                 continue;
             }
@@ -401,6 +610,11 @@ void HealthMonitorState::onTick() {
         double lx = left.x;
         double ly = left.y;
         double lz = left.z;
+        double lqx = left.qx;
+        double lqy = left.qy;
+        double lqz = left.qz;
+        double lqw = left.qw;
+        uint64_t bracket_end_seq = left.seq;
         bool paired = false;
         if (static_cast<int64_t>(left.stamp_ns) == item.t_target_ns) {
             paired = true;
@@ -409,69 +623,122 @@ void HealthMonitorState::onTick() {
             const int64_t gap_ns =
                 static_cast<int64_t>(right.stamp_ns) - static_cast<int64_t>(left.stamp_ns);
             if (gap_ns > 0 && gap_ns <= max_gap_ns) {
+                bracket_end_seq = right.seq;
                 const double alpha =
                     static_cast<double>(item.t_target_ns - static_cast<int64_t>(left.stamp_ns)) /
                     static_cast<double>(gap_ns);
                 lx = left.x + alpha * (right.x - left.x);
                 ly = left.y + alpha * (right.y - left.y);
                 lz = left.z + alpha * (right.z - left.z);
+                slerpQuaternion(left.qx, left.qy, left.qz, left.qw,
+                                right.qx, right.qy, right.qz, right.qw,
+                                alpha, lqx, lqy, lqz, lqw);
                 paired = true;
             }
         }
         if (!paired) {
-            position_distance_.metres = std::numeric_limits<double>::quiet_NaN();
-            position_distance_.available = false;
-            position_distance_.exceeded = false;
+            position_distance_ = PositionDistance{};
+            aligned_breach_since_s_.reset();
+            aligned_error_streak_ = 0;
+            aligned_error_last_s_ = -1.0;
         } else {
             const double err =
                 std::hypot(item.sample.x - lx, item.sample.y - ly, item.sample.z - lz);
+            const double yaw_err = shortestAngularDistanceRad(
+                quaternionYawRad(item.sample.qx, item.sample.qy, item.sample.qz, item.sample.qw),
+                quaternionYawRad(lqx, lqy, lqz, lqw));
+            double checked_yaw;
+            position_distance_.headings_observable =
+                tryQuaternionToYaw(item.sample.qx, item.sample.qy, item.sample.qz, item.sample.qw, checked_yaw) &&
+                tryQuaternionToYaw(lqx, lqy, lqz, lqw, checked_yaw);
+            position_distance_.optical_seq = item.sample.seq;
+            position_distance_.local_bracket_end_seq = bracket_end_seq;
+            position_distance_.local_target_ns = static_cast<uint64_t>(item.t_target_ns);
             position_distance_.metres = err;
-            position_distance_.available = std::isfinite(err);
+            position_distance_.yaw_error_rad = yaw_err;
+            position_distance_.evaluated_at_s = now;
+            position_distance_.oldest_receipt_s = std::min(left.rx_s, item.sample.rx_s);
+            position_distance_.oldest_receipt_monotonic_s.reset();
+            if (sd.last_valid_local_rx_monotonic_s && sd.last_valid_vrpn_rx_monotonic_s) {
+                position_distance_.oldest_receipt_monotonic_s =
+                    std::min(left.monotonic_rx_s, item.sample.monotonic_rx_s);
+            }
+            position_distance_.available = std::isfinite(err) && std::isfinite(yaw_err);
             position_distance_.exceeded =
                 position_distance_.available && err > cfg.max_aligned_position_error_m;
-            if (position_distance_.exceeded) {
-                aligned_error_tripped = true;
-                aligned_error_measured = std::max(aligned_error_measured, err);
+            position_distance_.yaw_exceeded =
+                position_distance_.available && yaw_err > cfg.max_aligned_yaw_error_rad;
+
+            const bool moderate_breach =
+                position_distance_.exceeded || position_distance_.yaw_exceeded;
+            if (moderate_breach) {
+                const double sample_rx = item.sample.monotonic_rx_s > 0.0
+                                             ? item.sample.monotonic_rx_s : item.sample.rx_s;
+                if (!aligned_breach_since_s_ || sample_rx <= aligned_error_last_s_ ||
+                    sample_rx - aligned_error_last_s_ > cfg.max_dt_local_pos + 1e-9) {
+                    aligned_breach_since_s_ = sample_rx;
+                    aligned_error_streak_ = 0;
+                }
+                if (aligned_error_streak_ < 10) ++aligned_error_streak_;
+                aligned_error_last_s_ = sample_rx;
+                const int required = std::max(1, cfg.aligned_pose_error_persist_count);
+                if (aligned_error_streak_ >= required &&
+                    sample_rx - *aligned_breach_since_s_ > cfg.pose_stale_timeout_s) {
+                    aligned_error_tripped = true;
+                    if (position_distance_.exceeded) {
+                        aligned_pos_tripped = true;
+                        aligned_pos_measured = std::max(aligned_pos_measured, err);
+                    }
+                    if (position_distance_.yaw_exceeded) {
+                        aligned_yaw_measured = std::max(aligned_yaw_measured, yaw_err);
+                    }
+                }
+            } else {
+                aligned_breach_since_s_.reset();
+                aligned_error_streak_ = 0;
+                aligned_error_last_s_ = -1.0;
             }
         }
         pending_vrpn_.pop_front();
     }
     if (aligned_error_tripped) {
-        emitSafetySignal(FlightSignal::AlignedPoseError, "aligned_pose_error",
-                         aligned_error_measured, cfg.max_aligned_position_error_m, 0.0);
+        if (aligned_pos_tripped) {
+            emitSafetySignal(FlightSignal::AlignedPoseError, "aligned_pose_error",
+                             aligned_pos_measured, cfg.max_aligned_position_error_m, 0.0);
+        } else {
+            emitSafetySignal(FlightSignal::AlignedPoseError, "aligned_yaw_error",
+                             aligned_yaw_measured, cfg.max_aligned_yaw_error_rad, 0.0);
+        }
     }
 
-    // Immediate 1-sample invalid pose arrival checks (captures unconsumed invalid
-    // increments even when a subsequent valid frame coalesced into the same turn).
-    if (sd.vrpn_pose_invalid_count > ss.last_seen_vrpn_invalid_count ||
-        (sd.vrpn_pose_invalid && !ss.was_vrpn_pose_invalid)) {
-        ss.last_seen_vrpn_invalid_count = sd.vrpn_pose_invalid_count;
-        ss.was_vrpn_pose_invalid = sd.vrpn_pose_invalid;
-        emitSafetySignal(
-            FlightSignal::VrpnPoseInvalid, "vrpn_pose_invalid",
-            static_cast<double>(std::max<uint64_t>(1U, sd.vrpn_pose_invalid_count)), 1.0, 0.0);
-    } else if (!sd.vrpn_pose_invalid) {
-        ss.was_vrpn_pose_invalid = false;
+    // Only real, consecutive rejected arrivals establish a persistent reflection.
+    // Timer wakes and coalesced invalid/valid callbacks do not add samples.
+    const auto& rejection = sd.mocap_rejection;
+    const double rejected_span_s = rejection.last_rx_s - rejection.first_rx_s;
+    if (rejection.count >= 3U &&
+        rejection.kind != SensorData::MocapRejection::Kind::Invalid &&
+        rejected_span_s >= kMocapQuarantineS &&
+        cfg.mocap_gross_bounds.outside(rejection.x, rejection.y, rejection.z) &&
+        cfg.mocap_gross_bounds.outside(sd.local_x, sd.local_y, sd.local_z) &&
+        !isLocalPositionFaulted()) {
+        const double violation = worldBoundsOvershoot(cfg.mocap_gross_bounds, rejection.x,
+                                                      rejection.y, rejection.z);
+        emitSafetySignal(FlightSignal::MocapGrossBounds, "corroborated_mocap_gross_bounds",
+                         violation, 0.0, rejected_span_s);
     }
+    // Rejected mocap samples never refresh the trusted pose. Its strict 2 s receipt
+    // timeout handles persistent invalidity, including silent and frozen streams.
 
-    if (sd.local_pose_invalid_count > ss.last_seen_local_invalid_count ||
-        (sd.local_pose_invalid && !ss.was_local_pose_invalid)) {
-        ss.last_seen_local_invalid_count = sd.local_pose_invalid_count;
-        ss.was_local_pose_invalid = sd.local_pose_invalid;
-        emitSafetySignal(
-            FlightSignal::LocalPoseInvalid, "local_pose_invalid",
-            static_cast<double>(std::max<uint64_t>(1U, sd.local_pose_invalid_count)), 1.0, 0.0,
-            true);
-    } else if (!sd.local_pose_invalid) {
-        ss.was_local_pose_invalid = false;
-    }
-
+    // Local ingress likewise keeps the last finite pose and immediately retires
+    // its pair on a malformed frame. The trusted receipt deadline adjudicates loss.
     // Pose stream staleness checks across all backends (T_stale configurable, default 2.0 s).
-    const double local_age = sd.last_valid_local_rx_s
-                                 ? std::max(0.0, now - *sd.last_valid_local_rx_s)
-                                 : sd.local_pos_stats.time_since_last_msg;
+    const double local_age =
+        (sd.last_valid_local_rx_monotonic_s || sd.last_valid_local_rx_s)
+            ? elapsedLivenessS(sd, sd.last_valid_local_rx_monotonic_s, sd.last_valid_local_rx_s, now)
+            : sd.local_pos_stats.time_since_last_msg;
     const bool local_timed_out_by_rx =
-        sd.last_valid_local_rx_s && (now - *sd.last_valid_local_rx_s) >= cfg.pose_stale_timeout_s;
+        hasElapsedLivenessAtLeast(sd, sd.last_valid_local_rx_monotonic_s, sd.last_valid_local_rx_s,
+                                  now, cfg.pose_stale_timeout_s, true);
     const bool local_currently_ok = sd.local_pos_stats.is_active && !local_timed_out_by_rx;
     if (ss.was_local_pos_active && !local_currently_ok) {
         emitSafetySignal(FlightSignal::TimeoutLocalPosition, "timeout_local_pose", local_age,
@@ -480,11 +747,13 @@ void HealthMonitorState::onTick() {
     ss.was_local_pos_active = local_currently_ok;
     ss.local_pose_timed_out = !local_currently_ok;
 
-    const double vrpn_age = sd.last_valid_vrpn_rx_s
-                                ? std::max(0.0, now - *sd.last_valid_vrpn_rx_s)
-                                : sd.vrpn_pose_stats.time_since_last_msg;
+    const double vrpn_age =
+        (sd.last_valid_vrpn_rx_monotonic_s || sd.last_valid_vrpn_rx_s)
+            ? elapsedLivenessS(sd, sd.last_valid_vrpn_rx_monotonic_s, sd.last_valid_vrpn_rx_s, now)
+            : sd.vrpn_pose_stats.time_since_last_msg;
     const bool vrpn_timed_out_by_rx =
-        sd.last_valid_vrpn_rx_s && (now - *sd.last_valid_vrpn_rx_s) >= cfg.pose_stale_timeout_s;
+        hasElapsedLivenessAtLeast(sd, sd.last_valid_vrpn_rx_monotonic_s, sd.last_valid_vrpn_rx_s,
+                                  now, cfg.pose_stale_timeout_s, true);
     const bool vrpn_currently_ok = sd.vrpn_pose_stats.is_active && !vrpn_timed_out_by_rx;
     if (ss.was_vrpn_pose_active && !vrpn_currently_ok) {
         emitSafetySignal(FlightSignal::TimeoutVrpnPose, "timeout_vrpn_pose", vrpn_age,
@@ -494,34 +763,73 @@ void HealthMonitorState::onTick() {
     ss.vrpn_pose_timed_out = !vrpn_currently_ok;
 
     const bool fused = trackingUsesFusedEstimate(controller_config.tracking_backend);
+    const bool paired_pva = usesPairedPvaTracking(controller_config.tracking_backend);
     if (fused && sd.feedback_source == FeedbackSource::RIGID_ESTIMATE) {
         checkSensorActiveEdge(sd.uav_state_estimate_stats, ss.was_uav_state_estimate_active,
                               FlightSignal::TimeoutEstimate, "timeout_state_estimate", 2.5);
     }
-    if (fused && sd.feedback_source == FeedbackSource::MAVROS_LOCAL) {
+    if ((fused && sd.feedback_source == FeedbackSource::MAVROS_LOCAL) || paired_pva) {
         checkSensorActiveEdge(sd.local_velocity_stats, ss.was_local_velocity_active,
                               FlightSignal::TimeoutLocalVelocity, "timeout_local_velocity", 2.5);
+    }
+    if (sd.requires_calibrated_imu) {
+        const auto state = controller_.flightState();
+        const bool ground = state == FlightState::Ready || state == FlightState::SelfCheck;
+        const double budget = ground ? cfg.timeout_imu : std::max(cfg.timeout_imu, cfg.pose_stale_timeout_s);
+        const bool fresh = sd.calibrated_imu_rx_s && !hasElapsedLivenessAtLeast(sd,
+            sd.calibrated_imu_monotonic_s, sd.calibrated_imu_rx_s, now, budget, !ground);
+        if (ss.was_imu_active && !fresh) {
+            const double age = elapsedLivenessS(sd, sd.calibrated_imu_monotonic_s,
+                                                sd.calibrated_imu_rx_s, now);
+            emitSafetySignal(FlightSignal::TimeoutImu, "timeout_calibrated_imu", age, budget, age);
+        }
+        ss.was_imu_active = fresh;
+    } else if ((fused && sd.feedback_source == FeedbackSource::MAVROS_LOCAL) || paired_pva) {
         checkSensorActiveEdge(sd.imu_stats, ss.was_imu_active, FlightSignal::TimeoutImu,
                               "timeout_imu", 2.5);
     }
-    checkSensorActiveEdge(sd.state_stats, ss.was_state_active, FlightSignal::TimeoutFcuState,
-                          "timeout_fcu_state", 2.5);
+    const bool fcu_disconnect_edge =
+        sd.fcu_disconnect_count > ss.last_seen_fcu_disconnect_count;
+    if (fcu_disconnect_edge) {
+        ss.last_seen_fcu_disconnect_count = sd.fcu_disconnect_count;
+    }
+    const bool fcu_connected_timed_out = hasElapsedLivenessAtLeast(
+        sd, sd.last_fcu_connected_rx_monotonic_s, sd.last_fcu_connected_rx_s, now,
+        kFcuStateTimeoutS, true);
+    const bool fcu_link_ok =
+        sd.state_stats.is_active && sd.fcu_connected && !fcu_connected_timed_out;
+    if (ss.was_state_active && (fcu_disconnect_edge || !fcu_link_ok)) {
+        const bool disconnected = fcu_disconnect_edge || !sd.fcu_connected;
+        const double measured =
+            disconnected
+                ? 0.0
+                : ((sd.last_fcu_connected_rx_monotonic_s || sd.last_fcu_connected_rx_s)
+                       ? elapsedLivenessS(sd, sd.last_fcu_connected_rx_monotonic_s,
+                                          sd.last_fcu_connected_rx_s, now)
+                       : sd.state_stats.time_since_last_msg);
+        emitSafetySignal(FlightSignal::TimeoutFcuState,
+                         disconnected ? "fcu_disconnected" : "timeout_fcu_state", measured,
+                         kFcuStateTimeoutS, measured);
+    }
+    ss.was_state_active = fcu_link_ok;
 
     const bool control_state_unusable = fused && sensor_checks::isControlStateActive(sd) &&
                                         !sensor_checks::isControlStateUsableForControl(sd);
     if (control_state_unusable && ss.state_estimate_unusable_since < 0.0) {
-        ss.state_estimate_unusable_since = now;
+        ss.state_estimate_unusable_since = sd.current_monotonic_s > 0.0 ? sd.current_monotonic_s : now;
     } else if (!control_state_unusable) {
         ss.state_estimate_unusable_since = -1.0;
     }
 
-    const double unusable_duration =
-        ss.state_estimate_unusable_since >= 0.0 ? now - ss.state_estimate_unusable_since : 0.0;
+    const double liveness_now = sd.current_monotonic_s > 0.0 ? sd.current_monotonic_s : now;
+    const double unusable_duration = ss.state_estimate_unusable_since >= 0.0
+                                         ? liveness_now - ss.state_estimate_unusable_since : 0.0;
+    const double estimator_budget = std::max(cfg.pose_stale_timeout_s, cfg.state_estimate_unusable_trip_delay);
     const bool estimate_unusable_trip =
-        control_state_unusable && unusable_duration >= cfg.state_estimate_unusable_trip_delay;
+        control_state_unusable && unusable_duration > estimator_budget;
     if (!ss.state_estimate_unusable && estimate_unusable_trip) {
         emitSafetySignal(FlightSignal::EstimateUnusable, "state_estimate_unusable",
-                         unusable_duration, cfg.state_estimate_unusable_trip_delay,
+                         unusable_duration, estimator_budget,
                          unusable_duration);
     }
     ss.state_estimate_unusable = estimate_unusable_trip;
@@ -612,35 +920,53 @@ void HealthMonitorState::onTick() {
 
 void HealthMonitorState::onFreshImu(std::vector<FlightSignal>& signals) {
     const auto config = controller_.getConfig();
-    if (config.tracking_backend != TrackingBackend::PX4_LOCAL)
-        return;
+    const auto& sd = controller_.getSensorData();
+    const bool position_command = config.tracking_backend == TrackingBackend::PX4_LOCAL ||
+                                  usesPairedPvaTracking(config.tracking_backend);
+    if (!position_command && !sd.requires_calibrated_imu) return;
     const auto& setpoint = controller_.getSetpoint();
-    const double acc_xy = std::sqrt(setpoint.ax * setpoint.ax + setpoint.ay * setpoint.ay);
-    if (acc_xy > config.safety.acc_saturation_xy) {
-        last_safety_trigger_.triggered = true;
-        last_safety_trigger_.event_id = static_cast<uint32_t>(FlightSignal::SaturationXY);
-        last_safety_trigger_.signal = FlightSignal::SaturationXY;
-        last_safety_trigger_.reason = "acc_saturation_xy";
-        last_safety_trigger_.measured = acc_xy;
-        last_safety_trigger_.threshold = config.safety.acc_saturation_xy;
-        last_safety_trigger_.dt_s = 0.0;
-        last_safety_trigger_.timestamp_s = controller_.getCurrentTime();
-        controller_.logError("[HealthMonitor] safety_trigger reason=acc_saturation_xy event_id=43");
-        signals.push_back(FlightSignal::SaturationXY);
+    // A FORCE payload is in newtons. Only enabled acceleration axes carry a
+    // demand in m/s²; the measured IMU envelope below remains independent.
+    const bool acceleration_command = position_command && (setpoint.type_mask & kForceBit) == 0U;
+    const auto demand = [&](double value, uint16_t ignore_bit) {
+        return acceleration_command && (setpoint.type_mask & ignore_bit) == 0U ? value : 0.0;
+    };
+    // Measured ENU acceleration is gravity-compensated. Only a contiguous
+    // calibrated IMU stream accumulates duration; a demand violation is immediate.
+    const bool numerical = sd.requires_calibrated_imu && sd.calibrated_imu_monotonic_s.has_value();
+    const double rx = sd.calibrated_imu_monotonic_s.value_or(0.0);
+    if (numerical) {
+        if (!previous_imu_s_ || rx < *previous_imu_s_ || rx - *previous_imu_s_ > config.safety.max_dt_imu) {
+            acceleration_xy_since_s_.reset();
+            acceleration_z_since_s_.reset();
+        }
+        previous_imu_s_ = rx;
     }
-    const double acc_z = std::abs(setpoint.az);
-    if (acc_z > config.safety.acc_saturation_z) {
-        last_safety_trigger_.triggered = true;
-        last_safety_trigger_.event_id = static_cast<uint32_t>(FlightSignal::SaturationZ);
-        last_safety_trigger_.signal = FlightSignal::SaturationZ;
-        last_safety_trigger_.reason = "acc_saturation_z";
-        last_safety_trigger_.measured = acc_z;
-        last_safety_trigger_.threshold = config.safety.acc_saturation_z;
-        last_safety_trigger_.dt_s = 0.0;
-        last_safety_trigger_.timestamp_s = controller_.getCurrentTime();
-        controller_.logError("[HealthMonitor] safety_trigger reason=acc_saturation_z event_id=44");
-        signals.push_back(FlightSignal::SaturationZ);
-    }
+    const auto check_axis = [&](FlightSignal signal, const char* axis, double requested,
+                                double measured, double limit, std::optional<double>& since) {
+        if (!numerical || !std::isfinite(measured) || measured <= limit) since.reset();
+        else if (!since) since = rx;
+        const double duration = since ? rx - *since : 0.0;
+        const bool imu_trip = duration > config.safety.pose_stale_timeout_s;
+        const bool demand_trip = requested > limit;
+        if (!imu_trip && !demand_trip) return;
+
+        const char* source = imu_trip ? (demand_trip ? "demand_and_imu" : "imu") : "demand";
+        const double value = imu_trip && demand_trip ? std::max(measured, requested)
+                                                    : (imu_trip ? measured : requested);
+        last_safety_trigger_ = {true, static_cast<uint32_t>(signal), signal,
+            std::string("acc_saturation_") + axis + "_" + source, value, limit,
+            imu_trip ? duration : 0.0, controller_.getCurrentTime()};
+        controller_.logError("[HealthMonitor] safety_trigger reason=%s measured=%.3f threshold=%.3f duration_s=%.3f",
+                             last_safety_trigger_.reason.c_str(), value, limit, last_safety_trigger_.dt_s);
+        signals.push_back(signal);
+    };
+    check_axis(FlightSignal::SaturationXY, "xy", std::hypot(demand(setpoint.ax, kIgnoreAfxBit),
+               demand(setpoint.ay, kIgnoreAfyBit)), std::hypot(sd.mavros_world_acceleration.x(),
+               sd.mavros_world_acceleration.y()), config.safety.acc_saturation_xy, acceleration_xy_since_s_);
+    check_axis(FlightSignal::SaturationZ, "z", std::abs(demand(setpoint.az, kIgnoreAfzBit)),
+               std::abs(sd.mavros_world_acceleration.z()), config.safety.acc_saturation_z,
+               acceleration_z_since_s_);
 }
 
 void HealthMonitorState::checkSensorActiveEdge(const SensorData::TopicStats& stats,
@@ -648,6 +974,8 @@ void HealthMonitorState::checkSensorActiveEdge(const SensorData::TopicStats& sta
                                                const char* reason, double threshold) {
     const bool currently_active = stats.is_active;
     if (was_active && !currently_active) {
+        // A status flag by itself cannot prove a receipt timeout.
+        if (!(stats.time_since_last_msg > threshold)) return;
         emitSafetySignal(signal, reason, stats.time_since_last_msg, threshold,
                          stats.time_since_last_msg);
     }

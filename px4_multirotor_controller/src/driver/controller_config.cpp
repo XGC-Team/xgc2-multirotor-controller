@@ -658,11 +658,87 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
             "safety/max_aligned_position_error_m must be finite and > 0");
     }
 
+    double max_aligned_yaw_error_deg =
+        config.safety.max_aligned_yaw_error_rad * 180.0 / 3.14159265358979323846;
+    parameters.param("safety/max_aligned_yaw_error_deg", max_aligned_yaw_error_deg,
+                     max_aligned_yaw_error_deg);
+    if (!std::isfinite(max_aligned_yaw_error_deg) || max_aligned_yaw_error_deg <= 0.0 ||
+        max_aligned_yaw_error_deg > 180.0) {
+        throw std::invalid_argument(
+            "safety/max_aligned_yaw_error_deg must be finite and in (0, 180]");
+    }
+    config.safety.max_aligned_yaw_error_rad =
+        max_aligned_yaw_error_deg * 3.14159265358979323846 / 180.0;
+
+    parameters.param("safety/aligned_pose_error_persist_count",
+                     config.safety.aligned_pose_error_persist_count,
+                     config.safety.aligned_pose_error_persist_count);
+    if (config.safety.aligned_pose_error_persist_count < 1 ||
+        config.safety.aligned_pose_error_persist_count > 10) {
+        throw std::invalid_argument(
+            "safety/aligned_pose_error_persist_count must be in [1, 10]");
+    }
+
+    parameters.param("safety/paired_local_pv_timeout_s",
+                     config.safety.paired_local_pv_timeout_s,
+                     config.safety.paired_local_pv_timeout_s);
+    if (!std::isfinite(config.safety.paired_local_pv_timeout_s) ||
+        config.safety.paired_local_pv_timeout_s <= 0.0) {
+        throw std::invalid_argument(
+            "safety/paired_local_pv_timeout_s must be finite and > 0");
+    }
+
+    parameters.param("safety/paired_pva_reference_grace_periods",
+                     config.safety.paired_pva_reference_grace_periods,
+                     config.safety.paired_pva_reference_grace_periods);
+    if (!std::isfinite(config.safety.paired_pva_reference_grace_periods) ||
+        config.safety.paired_pva_reference_grace_periods < 1.0 ||
+        config.safety.paired_pva_reference_grace_periods > 10.0) {
+        throw std::invalid_argument(
+            "safety/paired_pva_reference_grace_periods must be finite and in [1.0, 10.0]");
+    }
+
+    parameters.param("safety/max_paired_pva_dropout_s",
+                     config.safety.max_paired_pva_dropout_s,
+                     config.safety.max_paired_pva_dropout_s);
+    if (!std::isfinite(config.safety.max_paired_pva_dropout_s) ||
+        config.safety.max_paired_pva_dropout_s <= 0.0) {
+        throw std::invalid_argument(
+            "safety/max_paired_pva_dropout_s must be finite and > 0");
+    }
+
     parameters.param("safety/localization_delay_s", config.safety.localization_delay_s,
                      config.safety.localization_delay_s);
     if (!std::isfinite(config.safety.localization_delay_s) ||
         config.safety.localization_delay_s < 0.0) {
         throw std::invalid_argument("safety/localization_delay_s must be finite and >= 0");
+    }
+
+    parameters.param("yaw_smoother/max_rate_rad_s", config.yaw_smoother.max_rate_rad_s,
+                     config.yaw_smoother.max_rate_rad_s);
+    if (!std::isfinite(config.yaw_smoother.max_rate_rad_s) ||
+        config.yaw_smoother.max_rate_rad_s <= 0.0) {
+        throw std::invalid_argument("yaw_smoother/max_rate_rad_s must be finite and > 0");
+    }
+    parameters.param("yaw_smoother/max_accel_rad_s2", config.yaw_smoother.max_accel_rad_s2,
+                     config.yaw_smoother.max_accel_rad_s2);
+    if (!std::isfinite(config.yaw_smoother.max_accel_rad_s2) ||
+        config.yaw_smoother.max_accel_rad_s2 <= 0.0) {
+        throw std::invalid_argument("yaw_smoother/max_accel_rad_s2 must be finite and > 0");
+    }
+    parameters.param("yaw_smoother/hover_target_yaw_rad",
+                     config.yaw_smoother.hover_target_yaw_rad,
+                     config.yaw_smoother.hover_target_yaw_rad);
+    if (!std::isfinite(config.yaw_smoother.hover_target_yaw_rad)) {
+        throw std::invalid_argument("yaw_smoother/hover_target_yaw_rad must be finite");
+    }
+    parameters.param("yaw_smoother/publish_yaw_rate", config.yaw_smoother.publish_yaw_rate,
+                     config.yaw_smoother.publish_yaw_rate);
+    parameters.param("yaw_smoother/max_step_dt_s", config.yaw_smoother.max_step_dt_s,
+                     config.yaw_smoother.max_step_dt_s);
+    if (!std::isfinite(config.yaw_smoother.max_step_dt_s) ||
+        config.yaw_smoother.max_step_dt_s <= 0.0) {
+        throw std::invalid_argument("yaw_smoother/max_step_dt_s must be finite and > 0");
     }
 
     parameters.param("safety/mocap_gross_bounds/x_min", config.safety.mocap_gross_bounds.x_min,
@@ -702,6 +778,10 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
                      "Acc saturation XY (m/s²)");
     readParamWithLog(parameters, "acc_saturation_z", config.safety.acc_saturation_z,
                      "Acc saturation Z (m/s²)");
+    if (!std::isfinite(config.safety.acc_saturation_xy) || config.safety.acc_saturation_xy <= 0.0 ||
+        !std::isfinite(config.safety.acc_saturation_z) || config.safety.acc_saturation_z <= 0.0) {
+        throw std::invalid_argument("acc_saturation_xy and acc_saturation_z must be finite and positive");
+    }
     readParamWithLog(parameters, "state_estimate_unusable_trip_delay",
                      config.safety.state_estimate_unusable_trip_delay,
                      "State estimate unusable trip delay (s)");

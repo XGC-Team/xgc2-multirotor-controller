@@ -17,6 +17,7 @@ std::optional<double> TakeoffArmRequestState::nextWake() const {
 void TakeoffArmRequestState::onEnter() {
     controller_.logInfo("[TakeoffArmRequestState] Entering ARM Request State");
 
+    confirmed_offboard_session_ = controller_.offboardSession();
     confirmed_arm_frames_ = 0;
     arm_ready_event_posted_ = false;
 
@@ -42,12 +43,15 @@ void TakeoffArmRequestState::publishSetpointIfDue() {
     }
 }
 
-void TakeoffArmRequestState::requestArmIfDue() {
-    if (arm_request_timer_.elapsed().count() < ARM_REQUEST_INTERVAL) {
-        return;
-    }
+bool TakeoffArmRequestState::offboardSessionLost() const {
+    return confirmed_offboard_session_ != controller_.offboardSession();
+}
 
+void TakeoffArmRequestState::requestArmIfDue() {
     const auto& sensor_data = controller_.getSensorData();
+    if (arm_request_timer_.elapsed().count() < ARM_REQUEST_INTERVAL || sensor_data.fcu_armed ||
+        !sensor_data.fcu_connected || sensor_data.fcu_mode != "OFFBOARD" || offboardSessionLost()) return;
+
     controller_.logInfo("[TakeoffArmRequestState] Requesting ARM (periodic, armed: %s)",
                         sensor_data.fcu_armed ? "true" : "false");
     controller_.emitFlightEffect(FlightArmRequest{controller_.getCurrentTime(), true});
@@ -60,7 +64,7 @@ void TakeoffArmRequestState::updateArmConfirmation() {
         return;
     }
 
-    if (sensor_data.fcu_armed) {
+    if (sensor_data.fcu_connected && sensor_data.fcu_armed) {
         if (confirmed_arm_frames_ < REQUIRED_ARM_FRAMES) {
             ++confirmed_arm_frames_;
         }
