@@ -636,7 +636,7 @@ TEST_F(ControllerChainTest, Custom1RequestsAReferenceAndDfbcTracksIt) {
     const auto& request = vehicle_->reference_requests.front();
     EXPECT_STREQ(request.header.frame_id, "map");
     EXPECT_EQ(request.request_id, 1U);
-    EXPECT_NEAR(request.origin_position[2], vehicle_->altitude(), 1e-9);
+    EXPECT_NEAR(request.origin_position[2], vehicle_->lastEstimateAltitude(), 1e-9);
     // ... which the reference module accepts and publishes as the active reference, and the
     // controller then streams attitude-rate commands for it.
     ASSERT_TRUE(vehicle_->runUntil([&] { return vehicle_->attitude.size() > 20; }, 5.0));

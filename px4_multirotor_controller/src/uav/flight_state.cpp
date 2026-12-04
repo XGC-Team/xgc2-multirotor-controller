@@ -409,6 +409,7 @@ FlightSpec::Outcome FlightSpec::handle(TakeoffArmRequestState& arm, const Flight
 FlightSpec::Outcome FlightSpec::handle(TakeoffAscendingState&, const FlightChoose&, FlightRuntime& rt) {
     if (auto preemption = rt.takeoffPreemption()) return std::move(*preemption);
     if (rt.hasCommand(FlightCommand::Hover)) {
+        rt.controller_.clearHandoffHoverPosition();
         rt.selected_command_ = true;
         return Enter{HoverState(rt.controller_)};
     }

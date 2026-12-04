@@ -544,11 +544,165 @@ TEST(TakeoffAscending, AltitudeConfirmationIsTwoSidedAroundTarget) {
     tick(20);
     EXPECT_EQ(state(), state_type::TakeoffAscending);
 
-    // Settled near the target with physical mocap vz noise (0.08 m/s < 0.10 m/s): Hover is entered.
+    // Settled near the target with physical mocap vz noise (0.08 m/s < 0.10 m/s): Hover is entered
+    // and holds exact takeoff target altitude (1.0 m), NOT the +3 cm settled offset (1.03 m).
     set_altitude(1.03, 0.08);
     tick(10);
     EXPECT_EQ(state(), state_type::Hover);
-    EXPECT_NEAR(controller.getSetpoint().z, 1.03, 1e-9);
+    EXPECT_NEAR(controller.getSetpoint().z, 1.0, 1e-9);
+}
+
+TEST(TakeoffAscending, OvershootSettlementHandsOffExactTargetWhileManualHoverAndTimeoutDoNot) {
+    auto run_to_ascending = [&](SensorData& data, std::unique_ptr<DroneController>& controller,
+                                double& now, double init_x, double init_y, double init_z,
+                                double target_z) {
+        data = SensorData{};
+        data.local_pos_stats.is_active = data.local_velocity_stats.is_active = true;
+        data.imu_stats.is_active = data.state_stats.is_active = true;
+        data.uav_state_estimate_stats.is_active = data.vrpn_pose_stats.is_active = true;
+        data.uav_state_estimator_state = state_estimate::STATE_RUNNING;
+        data.fcu_connected = true;
+        data.local_x = data.vrpn_x = data.x = init_x;
+        data.local_y = data.vrpn_y = data.y = init_y;
+        data.local_z = data.vrpn_z = data.z = init_z;
+        data.local_qw = data.vrpn_qw = data.qw = 1.0;
+
+        controller = std::make_unique<DroneController>(data);
+        ControllerConfig config;
+        config.tracking_backend = TrackingBackend::PX4_LOCAL;
+        config.takeoff_altitude = target_z;
+        controller->setConfig(config);
+
+        auto tick = [&](double dt = 0.01) {
+            data.local_pos_stats.is_new = data.vrpn_pose_stats.is_new = true;
+            test::receiveGroundBackendInputs(data, now + dt);
+            controller->update(now += dt);
+            data.local_pos_stats.is_new = data.vrpn_pose_stats.is_new = false;
+            data.uav_state_estimate_stats.is_new = data.state_stats.is_new = false;
+            data.imu_stats.is_new = false;
+        };
+
+        tick();
+        ASSERT_EQ(controller->flightState(), FlightState::Ready);
+        ASSERT_TRUE(controller->postCommand(FlightCommand::Takeoff, now));
+        tick();
+        ASSERT_EQ(controller->flightState(), FlightState::TakeoffInit);
+        data.fcu_mode = "ALTCTL";
+        for (int i = 0; i < 2; ++i) { data.state_stats.is_new = true; tick(); }
+        ASSERT_EQ(controller->flightState(), FlightState::TakeoffOffboardRequest);
+        data.fcu_mode = "OFFBOARD";
+        data.state_stats.is_new = true;
+        tick();
+        ASSERT_EQ(controller->flightState(), FlightState::TakeoffArmRequest);
+        data.fcu_armed = true;
+        data.state_stats.is_new = true;
+        tick();
+        ASSERT_EQ(controller->flightState(), FlightState::TakeoffAscending);
+        ASSERT_DOUBLE_EQ(controller->getSetpoint().x, init_x);
+        ASSERT_DOUBLE_EQ(controller->getSetpoint().y, init_y);
+        ASSERT_DOUBLE_EQ(controller->getSetpoint().z, target_z);
+    };
+
+    // (a) Overshoot apex (1.63 m) descending slowly and settling at z = target + 0.095 (1.595 m)
+    //     hands off exact (setpoint.x, setpoint.y, target) to HoverState instead of latching 1.595 m.
+    {
+        SensorData data;
+        std::unique_ptr<DroneController> controller;
+        double now = 100.0;
+        run_to_ascending(data, controller, now, 1.25, -0.75, 0.05, 1.50);
+        auto step_pose = [&](double x, double y, double z, double vz, int frames) {
+            data.local_x = data.vrpn_x = data.x = x;
+            data.local_y = data.vrpn_y = data.y = y;
+            data.local_z = data.vrpn_z = data.z = z;
+            data.local_vz = data.vz = vz;
+            for (int i = 0; i < frames; ++i) {
+                data.local_pos_stats.is_new = data.vrpn_pose_stats.is_new = true;
+                test::receiveGroundBackendInputs(data, now + 0.02);
+                controller->update(now += 0.02);
+                data.local_pos_stats.is_new = data.vrpn_pose_stats.is_new = false;
+            }
+        };
+        step_pose(1.30, -0.70, 1.63, 0.00, 10);  // Overshoot apex above band
+        ASSERT_EQ(controller->flightState(), FlightState::TakeoffAscending);
+        step_pose(1.32, -0.68, 1.595, -0.02, 5);  // Settles inside upper band (target + 0.095)
+        EXPECT_EQ(controller->flightState(), FlightState::Hover);
+        EXPECT_DOUBLE_EQ(controller->getSetpoint().x, 1.25);
+        EXPECT_DOUBLE_EQ(controller->getSetpoint().y, -0.75);
+        EXPECT_DOUBLE_EQ(controller->getSetpoint().z, 1.50);
+        // Handoff was consumed once on Hover entry and cannot linger.
+        EXPECT_FALSE(controller->consumeHandoffHoverPosition().has_value());
+    }
+
+    // (b1) Manual FlightCommand::Hover mid-ascent latches measured current position (no jump to target).
+    {
+        SensorData data;
+        std::unique_ptr<DroneController> controller;
+        double now = 200.0;
+        run_to_ascending(data, controller, now, 1.25, -0.75, 0.05, 1.50);
+        data.local_x = data.vrpn_x = data.x = 1.40;
+        data.local_y = data.vrpn_y = data.y = -0.50;
+        data.local_z = data.vrpn_z = data.z = 0.85;
+        data.local_vz = data.vz = 0.30;
+        ASSERT_TRUE(controller->postCommand(FlightCommand::Hover, now));
+        data.local_pos_stats.is_new = data.vrpn_pose_stats.is_new = true;
+        test::receiveGroundBackendInputs(data, now + 0.02);
+        controller->update(now += 0.02);
+        EXPECT_EQ(controller->flightState(), FlightState::Hover);
+        EXPECT_DOUBLE_EQ(controller->getSetpoint().x, 1.40);
+        EXPECT_DOUBLE_EQ(controller->getSetpoint().y, -0.50);
+        EXPECT_DOUBLE_EQ(controller->getSetpoint().z, 0.85);
+    }
+
+    // (b2) Same-turn simultaneous FlightCommand::Hover + 5th settled frame still latches measured pose.
+    {
+        SensorData data;
+        std::unique_ptr<DroneController> controller;
+        double now = 250.0;
+        run_to_ascending(data, controller, now, 1.25, -0.75, 0.05, 1.50);
+        data.local_x = data.vrpn_x = data.x = 1.32;
+        data.local_y = data.vrpn_y = data.y = -0.68;
+        data.local_z = data.vrpn_z = data.z = 1.595;
+        data.local_vz = data.vz = -0.02;
+        for (int i = 0; i < 4; ++i) {
+            data.local_pos_stats.is_new = data.vrpn_pose_stats.is_new = true;
+            test::receiveGroundBackendInputs(data, now + 0.02);
+            controller->update(now += 0.02);
+            ASSERT_EQ(controller->flightState(), FlightState::TakeoffAscending);
+        }
+        ASSERT_TRUE(controller->postCommand(FlightCommand::Hover, now));
+        data.local_pos_stats.is_new = data.vrpn_pose_stats.is_new = true;
+        test::receiveGroundBackendInputs(data, now + 0.02);
+        controller->update(now += 0.02);
+        EXPECT_EQ(controller->flightState(), FlightState::Hover);
+        EXPECT_DOUBLE_EQ(controller->getSetpoint().x, 1.32);
+        EXPECT_DOUBLE_EQ(controller->getSetpoint().y, -0.68);
+        EXPECT_DOUBLE_EQ(controller->getSetpoint().z, 1.595);
+        EXPECT_FALSE(controller->consumeHandoffHoverPosition().has_value());
+    }
+
+    // (c) TakeoffTimeout mid-ascent transitions to LandingState from measured altitude (no target jump
+    //     and no stale handoff position left behind for any later HoverState).
+    {
+        SensorData data;
+        std::unique_ptr<DroneController> controller;
+        double now = 300.0;
+        run_to_ascending(data, controller, now, 1.25, -0.75, 0.05, 1.50);
+        data.local_x = data.vrpn_x = data.x = 1.40;
+        data.local_y = data.vrpn_y = data.y = -0.50;
+        data.local_z = data.vrpn_z = data.z = 0.85;
+        data.local_vz = data.vz = 0.0;
+        // Advance past ASCENDING_TIMEOUT (30.0 s) while refreshing sensor liveness.
+        for (int i = 0; i < 310; ++i) {
+            data.local_pos_stats.is_new = data.vrpn_pose_stats.is_new = true;
+            test::receiveGroundBackendInputs(data, now + 0.10);
+            controller->update(now += 0.10);
+            if (controller->flightState() != FlightState::TakeoffAscending) break;
+        }
+        EXPECT_EQ(controller->flightState(), FlightState::Landing);
+        EXPECT_NE(controller->getSetpoint().z, 1.50);
+        EXPECT_LT(controller->getSetpoint().vz, 0.0);
+        EXPECT_FALSE(controller->consumeHandoffHoverPosition().has_value());
+    }
 }
 TEST(NmpcGeneration, InvalidatedAndUnissuedResultsCannotPoisonNextScope) {
     NmpcResultBuffer buffer;

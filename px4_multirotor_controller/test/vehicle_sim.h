@@ -46,6 +46,9 @@ class Vehicle {
     double altitude() const {
         return z_;
     }
+    double lastEstimateAltitude() const {
+        return last_estimate_z_;
+    }
     const std::string& mode() const {
         return mode_;
     }
@@ -184,6 +187,7 @@ class Vehicle {
                 e.filter_pose_stamp_sec = seconds();
                 e.last_vrpn_pose_stamp_sec = seconds();
                 e.estimator_state = px4_multirotor_controller::state_estimate::STATE_RUNNING;
+                last_estimate_z_ = z_;
                 controller_.push("state_estimate", e, now_);
             }
         }
@@ -253,6 +257,7 @@ class Vehicle {
     uint64_t tick_{0};
     uint64_t seen_wakes_{0};
     double x_{0.0}, y_{0.0}, z_{0.0};
+    double last_estimate_z_{0.0};
     std::string mode_{"MANUAL"};
     bool armed_{false};
     bool sensors_off_{false};

@@ -105,8 +105,8 @@ void TakeoffAscendingState::updateAltitudeConfirmation() {
     }
 
     const auto& setpoint = controller_.getSetpoint();
-    // Two-sided: an overshoot apex (vz ~ 0 above the target) must not confirm, because Hover
-    // latches the current altitude and would hold the overshoot.
+    // Two-sided: an overshoot apex (> 0.10 m above target with vz ~ 0) must not confirm early;
+    // once settled within the band, postAltitudeReachedOnce() hands off exact setpoint.{x,y,z}.
     const bool altitude_ok =
         std::abs(sensor_checks::worldZ(sensor_data, backend) - setpoint.z) <= ALTITUDE_THRESHOLD;
     const bool velocity_ok =
@@ -127,10 +127,17 @@ void TakeoffAscendingState::postAltitudeReachedOnce() {
     }
 
     const auto& sensor_data = controller_.getSensorData();
+    const auto& setpoint = controller_.getSetpoint();
+    if (std::isfinite(setpoint.x) && std::isfinite(setpoint.y) && std::isfinite(setpoint.z)) {
+        controller_.setHandoffHoverPosition(
+            Eigen::Vector3d(setpoint.x, setpoint.y, setpoint.z));
+    } else {
+        controller_.clearHandoffHoverPosition();
+    }
     controller_.logInfo(
-        "[TakeoffAscendingState] Target altitude reached: %.2f m (%.1f s "
+        "[TakeoffAscendingState] Target altitude reached: %.2f m (target: %.2f m, %.1f s "
         "elapsed)",
-        sensor_checks::worldZ(sensor_data, controller_.getConfig().tracking_backend),
+        sensor_checks::worldZ(sensor_data, controller_.getConfig().tracking_backend), setpoint.z,
         std::chrono::duration<double>(controller_.flightElapsed()).count());
     altitude_reached_event_posted_ = true;
     controller_.emitFlightSignal(FlightSignal::AltitudeReached);
