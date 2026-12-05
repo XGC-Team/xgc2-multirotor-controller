@@ -430,7 +430,9 @@ TEST(ControllerTransports, QueuedPositiveArmIsRevokedBeforeServiceDispatchAndDis
     EXPECT_EQ(armed.load(), 0u);
 }
 
-TEST(ControllerTransports, RosLocalPvUsesActualExactTimePairs) {
+class RosLocalPvFrames : public testing::TestWithParam<bool> {};
+
+TEST_P(RosLocalPvFrames, UsesActualExactTimePairs) {
     ros::CallbackQueue queue;
     ros::NodeHandle nh("controller_exact_pair");
     nh.setCallbackQueue(&queue);
@@ -439,6 +441,7 @@ TEST(ControllerTransports, RosLocalPvUsesActualExactTimePairs) {
     ControllerConfig config;
     config.tracking_backend = TrackingBackend::PVA_SMC;
     config.hover_thrust.source = HoverThrustSource::INTERNAL;
+    config.pose_source = GetParam() ? "physical" : "simulation";
     driver.controller().setConfig(config);
     driver.start(Time(200.0));
     ros1_utils::PositionQualityStats quality;
@@ -560,9 +563,21 @@ TEST(ControllerTransports, RosLocalPvUsesActualExactTimePairs) {
     ASSERT_EQ(callbacksForOneMessage(), 1U);
     velocity.publish(speed);
     ASSERT_EQ(callbacksForOneMessage(), 1U);
-    EXPECT_FALSE(data.paired_local_pv);
+    ASSERT_EQ(data.paired_local_pv.has_value(), GetParam());
+    if (data.paired_local_pv) {
+        EXPECT_DOUBLE_EQ(data.paired_local_pv->velocity.x(), speed.twist.linear.x);
+    }
 
     position.header.stamp = ros::Time(100, 25);
+    speed.header.stamp = position.header.stamp;
+    speed.header.frame_id = "unrelated";
+    local.publish(position);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
+    velocity.publish(speed);
+    ASSERT_EQ(callbacksForOneMessage(), 1U);
+    EXPECT_FALSE(data.paired_local_pv);
+
+    position.header.stamp = ros::Time(100, 26);
     speed.header.stamp = position.header.stamp;
     speed.header.frame_id = "/map";
     local.publish(position);
@@ -573,6 +588,8 @@ TEST(ControllerTransports, RosLocalPvUsesActualExactTimePairs) {
     EXPECT_EQ(data.paired_local_pv->clock_generation, data.local_pv_generation);
     driver.stop();
 }
+
+INSTANTIATE_TEST_SUITE_P(PhysicalAndSimulation, RosLocalPvFrames, testing::Bool());
 
 TEST(ControllerTransports, ExactTimeRejectsDelayedFirstVelocityFromRetiredEpoch) {
     ros::CallbackQueue queue;

@@ -99,6 +99,10 @@ void SensorInputProducer::start() {
         if (on_input_) on_input_();
     });
     if (driver_ && usesPairedPvaTracking(driver_->controller().getConfig().tracking_backend)) {
+        if (driver_->controller().getConfig().pose_source == "physical") {
+            nh_.param<std::string>("mavros/local_position/frame_id", mavros_local_frame_, "map");
+            nh_.param<std::string>("mavros/local_position/tf/child_frame_id", mavros_child_frame_, "base_link");
+        }
         paired_position_ = std::make_unique<message_filters::Subscriber<geometry_msgs::PoseStamped>>(
             nh_, "mavros/local_position/pose", queue_size_);
         paired_velocity_ = std::make_unique<message_filters::Subscriber<geometry_msgs::TwistStamped>>(
@@ -250,10 +254,15 @@ void SensorInputProducer::rememberHalf(std::deque<PairHalf>& halves,
 
 void SensorInputProducer::localPvCallback(const geometry_msgs::PoseStamped::ConstPtr& position,
                                           const geometry_msgs::TwistStamped::ConstPtr& velocity) {
+    const auto position_frame = position ? frameName(position->header.frame_id) : std::string_view{};
+    const auto velocity_frame = velocity ? frameName(velocity->header.frame_id) : std::string_view{};
+    // MAVROS 1.x publishes ENU velocity on velocity_local but labels it with its TF child frame.
+    const bool mavros_local_velocity = position_frame == frameName(mavros_local_frame_) &&
+                                       velocity_frame == frameName(mavros_child_frame_);
+    const bool matching_frames = position_frame == velocity_frame || mavros_local_velocity;
     if (!position || !velocity || position->header.stamp != velocity->header.stamp ||
         position->header.stamp.isZero() ||
-        (!position->header.frame_id.empty() && !velocity->header.frame_id.empty() &&
-         frameName(position->header.frame_id) != frameName(velocity->header.frame_id)) ||
+        (!position->header.frame_id.empty() && !velocity->header.frame_id.empty() && !matching_frames) ||
         !isValidSe3Pose(position->pose.position.x, position->pose.position.y,
                         position->pose.position.z, position->pose.orientation.x,
                         position->pose.orientation.y, position->pose.orientation.z,

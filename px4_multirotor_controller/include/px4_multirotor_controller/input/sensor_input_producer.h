@@ -80,6 +80,8 @@ class SensorInputProducer {
     ros1_utils::PositionQualityDetector vrpn_quality_detector_;
     std::string state_estimate_topic_{"alg/state_estimator/state"};
     std::string vrpn_pose_topic_{"pose"};
+    std::string mavros_local_frame_;
+    std::string mavros_child_frame_;
     bool started_{false};
 };
 
