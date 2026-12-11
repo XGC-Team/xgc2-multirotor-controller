@@ -18,6 +18,10 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kErrorLogMinIntervalS = 1.0;
 constexpr double kMocapQuarantineS = 0.150;
 constexpr double kFcuStateTimeoutS = 2.5;
+// Retain >1 s of 120 Hz samples so ground alignment can honor the 0.500 s lag window
+// in either lead direction without dropping unpaired frames prematurely.
+constexpr size_t kMaxPairingHistorySamples =
+    SensorData::PoseRing::kCapacity > 128U ? SensorData::PoseRing::kCapacity : 128U;
 
 double elapsedLivenessS(const SensorData& sd, const std::optional<double>& monotonic_rx_s,
                         const std::optional<double>& domain_rx_s, double now_domain_s) {
@@ -538,7 +542,7 @@ void HealthMonitorState::onTick() {
             position_distance_ = PositionDistance{};
         }
         local_history_.push_back(s);
-        while (local_history_.size() > SensorData::PoseRing::kCapacity) {
+        while (local_history_.size() > kMaxPairingHistorySamples) {
             local_history_.pop_front();
         }
     }
@@ -564,7 +568,7 @@ void HealthMonitorState::onTick() {
             static_cast<int64_t>(std::llround(std::max(0.0, cfg.localization_delay_s) * 1e9));
         const int64_t t_target_ns = static_cast<int64_t>(v.stamp_ns) - delay_ns;
         pending_vrpn_.push_back(PendingVrpnSample{v, t_target_ns});
-        while (pending_vrpn_.size() > SensorData::PoseRing::kCapacity) {
+        while (pending_vrpn_.size() > kMaxPairingHistorySamples) {
             pending_vrpn_.pop_front();
         }
     }
@@ -593,8 +597,12 @@ void HealthMonitorState::onTick() {
             continue;
         }
         if (local_history_.empty()) {
-            if (pending_vrpn_expired(item) || pending_vrpn_.size() > 32) {
+            if (pending_vrpn_expired(item)) {
                 position_distance_ = PositionDistance{};
+                pending_vrpn_.pop_front();
+                continue;
+            }
+            if (pending_vrpn_.size() > kMaxPairingHistorySamples) {
                 pending_vrpn_.pop_front();
                 continue;
             }
@@ -608,8 +616,15 @@ void HealthMonitorState::onTick() {
             continue;
         }
         if (item.t_target_ns > newest_ns) {
-            if (pending_vrpn_expired(item) || pending_vrpn_.size() > 32) {
+            if (pending_vrpn_expired(item)) {
                 position_distance_ = PositionDistance{};
+                pending_vrpn_.pop_front();
+                continue;
+            }
+            if (pending_vrpn_.size() > kMaxPairingHistorySamples) {
+                // Shed only excess oldest unpaired optical samples; retain the last
+                // verified aligned bracket subject to ground_alignment_max_lag_s and
+                // pose_stale_timeout_s enforcement.
                 pending_vrpn_.pop_front();
                 continue;
             }

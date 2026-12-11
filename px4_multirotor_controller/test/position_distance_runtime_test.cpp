@@ -2489,5 +2489,134 @@ TEST_F(PositionDistanceRuntimeTest, AlignedPoseErrorPersistsHalfSecondWhileHonor
     EXPECT_EQ(controller_->getLastSafetyTrigger().reason, "aligned_pose_error");
 }
 
+TEST_F(PositionDistanceRuntimeTest, GroundAlignmentAt120HzRetainsBracketAcrossBothLeadDirections) {
+    const auto reset_in_arm_request = [&](double delay_s) {
+        controller_.reset();
+        sensor_ = SensorData{};
+        now_ = 100.0;
+        SetUp();
+        start();
+        auto cfg = controller_->getConfig();
+        cfg.pose_source = "physical";
+        cfg.safety.localization_delay_s = delay_s;
+        EXPECT_DOUBLE_EQ(cfg.safety.max_pairing_gap_s, 0.100);
+        EXPECT_DOUBLE_EQ(cfg.safety.ground_alignment_max_lag_s, 0.500);
+        EXPECT_DOUBLE_EQ(cfg.safety.aligned_pose_error_persist_s, 0.500);
+        EXPECT_DOUBLE_EQ(cfg.safety.pose_stale_timeout_s, 2.0);
+        controller_->setConfig(cfg);
+        for (int i = 0; i < 10; ++i) {
+            ingestFcuConnection(sensor_, true, now_, now_);
+            tick();
+        }
+        ASSERT_EQ(state(), state_type::Ready);
+        ingestFcuConnection(sensor_, true, now_, now_);
+        enterFlightState(state_type::TakeoffArmRequest);
+        ASSERT_EQ(state(), state_type::TakeoffArmRequest);
+        ASSERT_TRUE(controller_->getPositionDistance().available);
+    };
+
+    // Exercise both lead directions at 120 Hz (48 unpaired samples at 0.40 s, > legacy cap of 32),
+    // verifying TakeoffArmRequest holds through 0.40 s and trips to SelfCheck at 0.55 s (> 0.500 s).
+    for (bool optical_leads : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "rate_hz=120 optical_leads=" << optical_leads);
+        reset_in_arm_request(0.050);
+        const double base_t = now_;
+        const int origin = optical_leads ? 6 : 0;  // 6 / 120 s = 0.050 s localization_delay_s.
+        for (int i = 1; i <= origin + 48; ++i) {
+            now_ = base_t + static_cast<double>(i) / 120.0;
+            ingestFcuConnection(sensor_, true, now_, now_);
+            test::receiveGroundBackendInputs(sensor_, now_);
+            if (optical_leads) pushVrpn(sensor_, now_, 0.0, 0.0, 1.0);
+            else pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
+            controller_->update(now_);
+            ASSERT_TRUE(controller_->getPositionDistance().available) << "step=" << i;
+            ASSERT_EQ(state(), state_type::TakeoffArmRequest) << "step=" << i;
+        }
+        for (int i = origin + 49; i <= origin + 66; ++i) {
+            now_ = base_t + static_cast<double>(i) / 120.0;
+            ingestFcuConnection(sensor_, true, now_, now_);
+            test::receiveGroundBackendInputs(sensor_, now_);
+            if (optical_leads) pushVrpn(sensor_, now_, 0.0, 0.0, 1.0);
+            else pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
+            controller_->update(now_);
+            if (i <= origin + 60) {
+                EXPECT_EQ(state(), state_type::TakeoffArmRequest) << "step=" << i;
+            }
+        }
+        EXPECT_EQ(state(), state_type::SelfCheck);
+    }
+
+    // Even at 500 Hz (200 unpaired optical samples in 0.40 s, exceeding queue cap 128),
+    // shedding excess oldest pending samples preserves the last verified aligned bracket
+    // through 0.40 s and still trips past 0.500 s (at 0.55 s).
+    {
+        SCOPED_TRACE("rate_hz=500 optical_leads_overflow_shedding");
+        reset_in_arm_request(0.050);
+        const double base_t = now_;
+        const int origin = 25;  // 25 / 500 s = 0.050 s.
+        for (int i = 1; i <= origin + 200; ++i) {
+            now_ = base_t + static_cast<double>(i) * 0.002;
+            ingestFcuConnection(sensor_, true, now_, now_);
+            test::receiveGroundBackendInputs(sensor_, now_);
+            pushVrpn(sensor_, now_, 0.0, 0.0, 1.0);
+            controller_->update(now_);
+            ASSERT_TRUE(controller_->getPositionDistance().available) << "step=" << i;
+            ASSERT_EQ(state(), state_type::TakeoffArmRequest) << "step=" << i;
+        }
+        for (int i = origin + 201; i <= origin + 275; ++i) {
+            now_ = base_t + static_cast<double>(i) * 0.002;
+            ingestFcuConnection(sensor_, true, now_, now_);
+            test::receiveGroundBackendInputs(sensor_, now_);
+            pushVrpn(sensor_, now_, 0.0, 0.0, 1.0);
+            controller_->update(now_);
+        }
+        EXPECT_EQ(state(), state_type::SelfCheck);
+    }
+
+    // Continuous 120 Hz local catch-up after a 0.40 s optical lead re-brackets seamlessly.
+    {
+        SCOPED_TRACE("rate_hz=120 optical_lead_smooth_catchup");
+        reset_in_arm_request(0.050);
+        const double base_t = now_;
+        for (int i = 1; i <= 54; ++i) {
+            now_ = base_t + static_cast<double>(i) / 120.0;
+            ingestFcuConnection(sensor_, true, now_, now_);
+            test::receiveGroundBackendInputs(sensor_, now_);
+            pushVrpn(sensor_, now_, 0.0, 0.0, 1.0);
+            controller_->update(now_);
+        }
+        ASSERT_EQ(state(), state_type::TakeoffArmRequest);
+        for (int i = 1; i <= 48; ++i) {
+            const double local_stamp = base_t + static_cast<double>(i) / 120.0;
+            pushLocal(sensor_, local_stamp, 0.0, 0.0, 1.0);
+            controller_->update(now_);
+        }
+        EXPECT_TRUE(controller_->getPositionDistance().available);
+        EXPECT_EQ(controller_->getPositionDistance().optical_seq, sensor_.vrpn_pose_seq);
+        EXPECT_EQ(state(), state_type::TakeoffArmRequest);
+    }
+
+    // A local jump > max_pairing_gap_s (0.100 s) after a 120 Hz optical lead is still rejected.
+    {
+        SCOPED_TRACE("rate_hz=120 optical_lead_rejects_large_interpolation_gap");
+        reset_in_arm_request(0.050);
+        const double base_t = now_;
+        for (int i = 1; i <= 54; ++i) {
+            now_ = base_t + static_cast<double>(i) / 120.0;
+            ingestFcuConnection(sensor_, true, now_, now_);
+            test::receiveGroundBackendInputs(sensor_, now_);
+            pushVrpn(sensor_, now_, 0.0, 0.0, 1.0);
+            controller_->update(now_);
+        }
+        ASSERT_TRUE(controller_->getPositionDistance().available);
+        // Land strictly after the 54th VRPN target (base_t + 0.40 s) so no exact timestamp matches;
+        // every pending optical target must interpolate across the 0.404 s (> 0.100 s) gap and fail.
+        pushLocal(sensor_, base_t + 0.404, 0.0, 0.0, 1.0);
+        controller_->update(now_);
+        EXPECT_FALSE(controller_->getPositionDistance().available);
+        EXPECT_EQ(state(), state_type::SelfCheck);
+    }
+}
+
 }  // namespace
 }  // namespace px4_multirotor_controller

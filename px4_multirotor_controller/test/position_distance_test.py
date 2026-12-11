@@ -488,6 +488,24 @@ void testGroundAlignmentMaxLagPreservesPairingGap() {
     gap_f.pushVrpn(100.31, 0.0, 0.0, 1.0);   // targets 100.26 inside [100.20, 100.32].
     gap_f.tick(100.32);
     assert(!gap_f.getPositionDistance().available);
+
+    // 120 Hz optical lead (> 32 queued samples) and 500 Hz shedding (> 128 queued samples)
+    // retain the last verified aligned bracket through 0.40 s and reject past 0.500 s.
+    for (int rate_hz : {120, 500}) {
+        const int origin = rate_hz / 20;  // 0.050 s localization_delay_s.
+        const int ok_steps = (rate_hz * 2) / 5;  // 0.400 s.
+        const int fail_steps = (rate_hz * 11) / 20;  // 0.550 s.
+        Fixture hf;
+        seed(hf);
+        for (int i = 1; i <= origin + fail_steps; ++i) {
+            const double t = 100.20 + static_cast<double>(i) / static_cast<double>(rate_hz);
+            refresh(hf, t);
+            hf.pushVrpn(t, 0.0, 0.0, 1.0);
+            hf.tick(t);
+            if (i <= origin + ok_steps) assert(hf.health.isAlignedPoseConsistentAndFresh());
+        }
+        assert(!hf.health.isAlignedPoseConsistentAndFresh());
+    }
 }
 int main() {
     testAligned50MsAnd0MsPairingAndClosedThreshold();
