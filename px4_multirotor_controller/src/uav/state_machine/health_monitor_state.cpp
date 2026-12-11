@@ -211,7 +211,7 @@ bool HealthMonitorState::isAlignedPoseConsistentAndFresh() const {
         // clock too, even if the local clock continues and receipts are fresh.
         const double lag = static_cast<double>(*sd.last_valid_local_stamp_ns -
                                                position_distance_.local_target_ns) * 1e-9;
-        if (lag > cfg.localization_delay_s + cfg.max_pairing_gap_s + 1e-9) return false;
+        if (lag > cfg.localization_delay_s + cfg.ground_alignment_max_lag_s + 1e-9) return false;
         if (position_distance_.optical_seq == sd.vrpn_pose_seq &&
             position_distance_.local_bracket_end_seq == sd.local_pose_seq) return true;
 
@@ -221,7 +221,7 @@ bool HealthMonitorState::isAlignedPoseConsistentAndFresh() const {
         // or slowly advancing local clock cannot extend the source-time budget.
         const double uncovered_s = static_cast<double>(*sd.last_valid_vrpn_stamp_ns -
             position_distance_.local_target_ns) * 1e-9 - cfg.localization_delay_s;
-        if (uncovered_s < -1e-9 || uncovered_s > cfg.max_pairing_gap_s + 1e-9) return false;
+        if (uncovered_s < -1e-9 || uncovered_s > cfg.ground_alignment_max_lag_s + 1e-9) return false;
     }
     const double pos_err =
         std::hypot(sd.vrpn_x - sd.local_x, sd.vrpn_y - sd.local_y, sd.vrpn_z - sd.local_z);
@@ -713,7 +713,7 @@ void HealthMonitorState::onTick() {
                 aligned_error_last_s_ = sample_rx;
                 const int required = std::max(1, cfg.aligned_pose_error_persist_count);
                 if (aligned_error_streak_ >= required &&
-                    sample_rx - *aligned_breach_since_s_ > cfg.pose_stale_timeout_s) {
+                    sample_rx - *aligned_breach_since_s_ > cfg.aligned_pose_error_persist_s) {
                     aligned_error_tripped = true;
                     if (position_distance_.exceeded) {
                         aligned_pos_tripped = true;

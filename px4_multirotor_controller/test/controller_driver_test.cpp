@@ -288,6 +288,10 @@ TEST(ControllerConfiguration, OwningProfileValuesAndValidation) {
     EXPECT_EQ(config.pose_source, "simulation");
     EXPECT_EQ(config.vrpn_pose_topic, "pose");
     EXPECT_DOUBLE_EQ(config.safety.localization_delay_s, 0.0);
+    EXPECT_DOUBLE_EQ(config.safety.max_pairing_gap_s, 0.100);
+    EXPECT_DOUBLE_EQ(config.safety.ground_alignment_max_lag_s, 0.500);
+    EXPECT_EQ(config.safety.aligned_pose_error_persist_count, 2);
+    EXPECT_DOUBLE_EQ(config.safety.aligned_pose_error_persist_s, 0.500);
     EXPECT_DOUBLE_EQ(config.safety.position_jump_threshold, 1.5);
     EXPECT_DOUBLE_EQ(config.safety.acc_saturation_xy, 6.0);
     EXPECT_DOUBLE_EQ(config.safety.acc_saturation_z, 4.5);
@@ -362,6 +366,46 @@ TEST(ControllerConfiguration, OwningProfileValuesAndValidation) {
     auto physical_delay_cfg = readControllerConfig(ControllerParameters(physical_delay_getter));
     EXPECT_EQ(physical_delay_cfg.pose_source, "physical");
     EXPECT_DOUBLE_EQ(physical_delay_cfg.safety.localization_delay_s, 0.075);
+
+    auto lag_override_getter = [](const std::string& key, ControllerParameterValue& value) {
+        if (key == "world_boundary_json") { value = std::string("null"); return true; }
+        if (key == "safety/ground_alignment_max_lag_s") { value = 0.35; return true; }
+        return false;
+    };
+    EXPECT_DOUBLE_EQ(
+        readControllerConfig(ControllerParameters(lag_override_getter))
+            .safety.ground_alignment_max_lag_s,
+        0.35);
+    for (double bad_lag : {0.0, -0.1, std::numeric_limits<double>::quiet_NaN()}) {
+        auto bad_lag_getter = [bad_lag](const std::string& key, ControllerParameterValue& value) {
+            if (key == "world_boundary_json") { value = std::string("null"); return true; }
+            if (key == "safety/ground_alignment_max_lag_s") { value = bad_lag; return true; }
+            return false;
+        };
+        EXPECT_THROW(readControllerConfig(ControllerParameters(bad_lag_getter)),
+                     std::invalid_argument);
+    }
+
+    auto persist_override_getter = [](const std::string& key, ControllerParameterValue& value) {
+        if (key == "world_boundary_json") { value = std::string("null"); return true; }
+        if (key == "safety/aligned_pose_error_persist_s") { value = 0.75; return true; }
+        return false;
+    };
+    EXPECT_DOUBLE_EQ(
+        readControllerConfig(ControllerParameters(persist_override_getter))
+            .safety.aligned_pose_error_persist_s,
+        0.75);
+    for (double bad_persist : {0.0, -0.1, std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity()}) {
+        auto bad_persist_getter = [bad_persist](const std::string& key,
+                                                ControllerParameterValue& value) {
+            if (key == "world_boundary_json") { value = std::string("null"); return true; }
+            if (key == "safety/aligned_pose_error_persist_s") { value = bad_persist; return true; }
+            return false;
+        };
+        EXPECT_THROW(readControllerConfig(ControllerParameters(bad_persist_getter)),
+                     std::invalid_argument);
+    }
 
     auto bad_getter = [](const std::string& key, ControllerParameterValue& value) {
         if (key == "world_boundary_json") { value = std::string("null"); return true; }

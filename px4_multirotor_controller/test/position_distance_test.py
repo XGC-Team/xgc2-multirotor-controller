@@ -130,7 +130,8 @@ struct ControllerConfig {
         double max_aligned_position_error_m{0.70};
         double max_aligned_yaw_error_rad{45.0 * 3.14159265358979323846 / 180.0};
         int aligned_pose_error_persist_count{2};
-        double max_pairing_gap_s{0.100}, max_dt_local_pos{0.2};
+        double aligned_pose_error_persist_s{0.500};
+        double max_pairing_gap_s{0.100}, ground_alignment_max_lag_s{0.500}, max_dt_local_pos{0.2};
         double paired_local_pv_timeout_s{0.50};
         double max_velocity_xy{5}, max_velocity_z{2};
         double acc_saturation_xy{6}, acc_saturation_z{4.5}, emergency_acc_xy{10}, emergency_acc_z{8}, state_estimate_unusable_trip_delay{.15};
@@ -273,11 +274,12 @@ void testAligned50MsAnd0MsPairingAndClosedThreshold() {
     f0.tick(100.10);
     assert(f0.getPositionDistance().exceeded);
     assert(f0.controller.signals.empty());
-    for (int i = 1; i <= 40; ++i) {
+    for (int i = 1; i <= 10; ++i) {
         const double t = 100.10 + i * 0.05;
         f0.pushLocal(t, 0.0, 0.0, 1.0);
         f0.pushVrpn(t, 0.701, 0.0, 1.0);
         f0.tick(t);
+        if (i == 8) assert(f0.controller.signals.empty());  // 0.45 s <= 0.500 s persist window.
     }
     assert(!f0.controller.signals.empty() && f0.controller.signals.back() == FlightSignal::AlignedPoseError);
     // A single disagreement, even above twice the admission threshold, is diagnostic.
@@ -430,12 +432,70 @@ void testClockResetConsolidatedToIngressFlag() {
     assert(!f.getPositionDistance().available);
     assert(f.health.mocapStampAnomalyCount() == 3U);
 }
+void testGroundAlignmentMaxLagPreservesPairingGap() {
+    auto refresh = [](Fixture& f, double t) {
+        f.controller.sensor.local_velocity_stats.last_message_time.sec = static_cast<uint32_t>(t);
+        f.controller.sensor.local_velocity_stats.last_message_time.nsec =
+            static_cast<uint32_t>(std::llround((t - std::floor(t)) * 1e9));
+        f.controller.sensor.imu_stats.last_message_time =
+            f.controller.sensor.local_velocity_stats.last_message_time;
+        f.controller.sensor.last_fcu_connected_rx_s = t;
+    };
+    auto seed = [&](Fixture& f) {
+        f.controller.config.pose_source = "physical";
+        f.controller.config.safety.localization_delay_s = 0.050;
+        for (int i = 0; i <= 4; ++i) {
+            const double t = 100.0 + i * 0.05;
+            refresh(f, t);
+            f.pushLocal(t, 0.0, 0.0, 1.0);
+            f.pushVrpn(t, 0.0, 0.0, 1.0);
+            f.tick(t);
+        }
+        assert(f.getPositionDistance().available);
+        assert(f.health.isAlignedPoseConsistentAndFresh());
+    };
+
+    // Optical lag of 0.15 s, 0.45 s, and 0.50 s remains admissible; 0.55 s is rejected.
+    Fixture lag_f;
+    seed(lag_f);
+    for (int i = 1; i <= 11; ++i) {
+        const double t = 100.20 + i * 0.05;
+        refresh(lag_f, t);
+        lag_f.pushLocal(t, 0.0, 0.0, 1.0);
+        lag_f.tick(t);
+        if (i == 3 || i == 9 || i == 10) assert(lag_f.health.isAlignedPoseConsistentAndFresh());
+    }
+    assert(!lag_f.health.isAlignedPoseConsistentAndFresh());
+
+    // Uncovered leading optical tail: i=1 (100.25) pairs at local_target=100.20 (delay=0.05 s),
+    // so uncovered_s hits 0.15 s at i=4, 0.45 s at i=10, 0.50 s at i=11 (allowed), and 0.55 s at i=12 (rejected).
+    Fixture lead_f;
+    seed(lead_f);
+    for (int i = 1; i <= 12; ++i) {
+        const double t = 100.20 + i * 0.05;
+        refresh(lead_f, t);
+        lead_f.pushVrpn(t, 0.0, 0.0, 1.0);
+        lead_f.tick(t);
+        if (i == 4 || i == 10 || i == 11) assert(lead_f.health.isAlignedPoseConsistentAndFresh());
+    }
+    assert(!lead_f.health.isAlignedPoseConsistentAndFresh());
+
+    // Linear interpolation gap in local_history_ still strictly enforces max_pairing_gap_s = 0.100 s.
+    Fixture gap_f;
+    seed(gap_f);
+    refresh(gap_f, 100.32);
+    gap_f.pushLocal(100.32, 0.0, 0.0, 1.0);  // 0.12 s > 0.100 s (and < 0.500 s).
+    gap_f.pushVrpn(100.31, 0.0, 0.0, 1.0);   // targets 100.26 inside [100.20, 100.32].
+    gap_f.tick(100.32);
+    assert(!gap_f.getPositionDistance().available);
+}
 int main() {
     testAligned50MsAnd0MsPairingAndClosedThreshold();
     testPerAxisJumpDiagonalAndNormalizedQuatAndLocalJump();
     testInvalidBurstAndBackendDoesNotReplaceCanonical();
     testClockResetConsolidatedToIngressFlag();
-    std::cout << "4 production HealthMonitor aligned/jump/invalid/clock-reset cases passed\n";
+    testGroundAlignmentMaxLagPreservesPairingGap();
+    std::cout << "5 production HealthMonitor aligned/jump/invalid/clock-reset/ground-lag cases passed\n";
 }
 '''
 

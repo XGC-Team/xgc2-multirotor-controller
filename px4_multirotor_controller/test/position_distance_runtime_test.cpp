@@ -444,13 +444,13 @@ TEST_F(PositionDistanceRuntimeTest, ExactEightHzAlignmentsAccumulateOnlyContinuo
     observe(0.125, 0);
     observe(0.125, half_yaw25);
     auto continue_breach = [&] {
-        for (unsigned i = 0; i < 15; ++i) {
+        for (unsigned i = 0; i < 3; ++i) {
             observe(i % 2 ? 0.120 : 0.130, half_yaw50);
             EXPECT_EQ(state(), state_type::Hover);
         }
     };
     continue_breach();
-    // A real interruption prevents two separate breaches from summing to 2 s.
+    // A real interruption prevents two separate breaches from summing past 0.500 s.
     observe(0.5, half_yaw50);
     continue_breach();
     observe(0.14, half_yaw50);
@@ -1561,7 +1561,7 @@ TEST_F(PositionDistanceRuntimeTest, F05_TransientLocalAttitudeStepAndSustainedAl
     EXPECT_FALSE(controller_->isLocalPositionFaulted());
 
     // Separate run for gradual 50-deg yaw drift (inside jump rate, > 45-deg aligned yaw limit
-    // when enable_yaw_control=true): diagnostic during short crossings and actionable after > 2 s.
+    // when enable_yaw_control=true): diagnostic during short crossings and actionable after > 0.5 s.
     sensor_ = SensorData{};
     SetUp();
     now_ = 300.0;
@@ -1626,7 +1626,8 @@ TEST_F(PositionDistanceRuntimeTest, F05_Custom1TransientSpatialReflectionsAndDis
         now_ += 0.02;
         pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
         provideTrackingInput();
-        const double canonical_x = i < 21 ? 4.0 : (i < 62 ? 0.85 : 0.0);
+        // Keep the moderate disagreement to 0.40 s (< 0.500 s aligned_pose_error_persist_s).
+        const double canonical_x = i < 21 ? 4.0 : (i < 42 ? 0.85 : 0.0);
         pushVrpn(sensor_, now_, canonical_x, 0.0, 1.0);
         controller_->update(now_);
         EXPECT_EQ(state(), state_type::Custom1);
@@ -2354,6 +2355,138 @@ TEST_F(PositionDistanceRuntimeTest, AccSaturationCommandClampDecoupledFromEmerge
     tick();
     EXPECT_EQ(state(), state_type::Landing);
     EXPECT_EQ(controller_->getLastSafetyTrigger().reason, "acc_saturation_xy_demand");
+}
+
+TEST_F(PositionDistanceRuntimeTest, GroundAlignmentToleratesHalfSecondLagWhileKeepingPairingGap) {
+    for (bool arm_state : {false, true}) {
+        for (bool optical_leads : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "arm_state=" << arm_state << " optical_leads=" << optical_leads);
+            controller_.reset();
+            sensor_ = SensorData{};
+            now_ = 100.0;
+            SetUp();
+            start();
+            auto cfg = controller_->getConfig();
+            cfg.pose_source = "physical";
+            cfg.safety.localization_delay_s = 0.050;
+            EXPECT_DOUBLE_EQ(cfg.safety.max_pairing_gap_s, 0.100);
+            EXPECT_DOUBLE_EQ(cfg.safety.ground_alignment_max_lag_s, 0.500);
+            controller_->setConfig(cfg);
+            const auto refresh_fcu = [&] {
+                ingestFcuConnection(sensor_, true, now_, now_);
+            };
+            for (int i = 0; i < 10; ++i) {
+                refresh_fcu();
+                tick();
+            }
+            const uint32_t expected_active =
+                arm_state ? state_type::TakeoffArmRequest : state_type::Ready;
+            ASSERT_EQ(state(), state_type::Ready);
+            if (arm_state) {
+                refresh_fcu();
+                enterFlightState(state_type::TakeoffArmRequest);
+            }
+            const double base_t = now_;
+            // When optical leads with localization_delay_s = 0.050 s, i = 1 (base_t + 0.05) still
+            // pairs at local_target = base_t, shifting the uncovered tail origin forward by 0.05 s.
+            const int origin = optical_leads ? 1 : 0;
+            for (int i = 1; i <= origin + 10; ++i) {
+                now_ = base_t + i * 0.05;
+                refresh_fcu();
+                test::receiveGroundBackendInputs(sensor_, now_);
+                if (optical_leads) pushVrpn(sensor_, now_, 0.0, 0.0, 1.0);
+                else pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
+                controller_->update(now_);
+                if (i == origin + 3 || i == origin + 9 || i == origin + 10) {
+                    EXPECT_EQ(state(), expected_active);
+                }
+            }
+            // Past 0.500 s ground_alignment_max_lag_s, ground admission drops back to SelfCheck.
+            now_ = base_t + (origin + 11) * 0.05;
+            refresh_fcu();
+            test::receiveGroundBackendInputs(sensor_, now_);
+            if (optical_leads) pushVrpn(sensor_, now_, 0.0, 0.0, 1.0);
+            else pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
+            controller_->update(now_);
+            EXPECT_EQ(state(), state_type::SelfCheck);
+        }
+    }
+
+    // Linear interpolation bracket in local_history_ still enforces max_pairing_gap_s = 0.100 s.
+    controller_.reset();
+    sensor_ = SensorData{};
+    now_ = 100.0;
+    SetUp();
+    start();
+    auto cfg = controller_->getConfig();
+    cfg.pose_source = "physical";
+    cfg.safety.localization_delay_s = 0.050;
+    controller_->setConfig(cfg);
+    for (int i = 0; i < 10; ++i) {
+        ingestFcuConnection(sensor_, true, now_, now_);
+        tick();
+    }
+    ASSERT_TRUE(controller_->getPositionDistance().available);
+    const double base_t = now_;
+    now_ = base_t + 0.12;  // > 0.100 s max_pairing_gap_s, < 0.500 s ground_alignment_max_lag_s.
+    test::receiveGroundBackendInputs(sensor_, now_);
+    pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
+    pushVrpn(sensor_, base_t + 0.11, 0.0, 0.0, 1.0);  // targets base_t + 0.06 inside gap.
+    controller_->update(now_);
+    EXPECT_FALSE(controller_->getPositionDistance().available);
+}
+
+TEST_F(PositionDistanceRuntimeTest, AlignedPoseErrorPersistsHalfSecondWhileHonoringCountAndTimeout) {
+    start();
+    const auto defaults = controller_->getConfig();
+    EXPECT_DOUBLE_EQ(defaults.safety.aligned_pose_error_persist_s, 0.500);
+    EXPECT_EQ(defaults.safety.aligned_pose_error_persist_count, 2);
+    EXPECT_DOUBLE_EQ(defaults.safety.pose_stale_timeout_s, 2.0);
+    enterFlightState(state_type::Hover);
+
+    // Consecutive 0.85 m (> 0.70 m) breach stays in Hover through 0.45 s and lands at 0.55 s.
+    for (int i = 0; i <= 10; ++i) {
+        now_ += 0.05;
+        pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
+        pushVrpn(sensor_, now_, 0.85, 0.0, 1.0);
+        controller_->update(now_);
+        if (i <= 9) {
+            EXPECT_EQ(state(), state_type::Hover) << "elapsed=" << (i * 0.05);
+        }
+    }
+    EXPECT_FALSE(controller_->getLastSafetyTrigger().triggered);
+    now_ += 0.05;  // elapsed = 0.55 s > 0.500 s.
+    pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
+    pushVrpn(sensor_, now_, 0.85, 0.0, 1.0);
+    controller_->update(now_);
+    EXPECT_EQ(state(), state_type::Landing);
+    EXPECT_EQ(controller_->getLastSafetyTrigger().reason, "aligned_pose_error");
+
+    // aligned_pose_error_persist_count is still enforced even after aligned_pose_error_persist_s elapses.
+    controller_.reset();
+    sensor_ = SensorData{};
+    now_ = 200.0;
+    SetUp();
+    start();
+    auto cfg = controller_->getConfig();
+    cfg.safety.aligned_pose_error_persist_s = 0.05;
+    cfg.safety.aligned_pose_error_persist_count = 3;
+    controller_->setConfig(cfg);
+    enterFlightState(state_type::Hover);
+    for (int i = 0; i < 2; ++i) {
+        now_ += 0.08;
+        pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
+        pushVrpn(sensor_, now_, 0.85, 0.0, 1.0);
+        controller_->update(now_);
+        EXPECT_EQ(state(), state_type::Hover);
+    }
+    now_ += 0.08;  // 3rd consecutive breach spanning 0.16 s > 0.05 s.
+    pushLocal(sensor_, now_, 0.0, 0.0, 1.0);
+    pushVrpn(sensor_, now_, 0.85, 0.0, 1.0);
+    controller_->update(now_);
+    EXPECT_EQ(state(), state_type::Landing);
+    EXPECT_EQ(controller_->getLastSafetyTrigger().reason, "aligned_pose_error");
 }
 
 }  // namespace

@@ -701,6 +701,15 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
             "safety/aligned_pose_error_persist_count must be in [1, 10]");
     }
 
+    parameters.param("safety/aligned_pose_error_persist_s",
+                     config.safety.aligned_pose_error_persist_s,
+                     config.safety.aligned_pose_error_persist_s);
+    if (!std::isfinite(config.safety.aligned_pose_error_persist_s) ||
+        config.safety.aligned_pose_error_persist_s <= 0.0) {
+        throw std::invalid_argument(
+            "safety/aligned_pose_error_persist_s must be finite and > 0");
+    }
+
     parameters.param("safety/paired_local_pv_timeout_s",
                      config.safety.paired_local_pv_timeout_s,
                      config.safety.paired_local_pv_timeout_s);
@@ -734,6 +743,15 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
     if (!std::isfinite(config.safety.localization_delay_s) ||
         config.safety.localization_delay_s < 0.0) {
         throw std::invalid_argument("safety/localization_delay_s must be finite and >= 0");
+    }
+
+    parameters.param("safety/ground_alignment_max_lag_s",
+                     config.safety.ground_alignment_max_lag_s,
+                     config.safety.ground_alignment_max_lag_s);
+    if (!std::isfinite(config.safety.ground_alignment_max_lag_s) ||
+        config.safety.ground_alignment_max_lag_s <= 0.0) {
+        throw std::invalid_argument(
+            "safety/ground_alignment_max_lag_s must be finite and > 0");
     }
 
     parameters.param("yaw_smoother/max_rate_rad_s", config.yaw_smoother.max_rate_rad_s,

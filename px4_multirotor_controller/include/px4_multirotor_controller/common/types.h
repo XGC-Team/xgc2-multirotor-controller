@@ -220,7 +220,9 @@ struct ControllerConfig {
         double max_aligned_position_error_m{0.70};
         double max_aligned_yaw_error_rad{45.0 * 3.14159265358979323846 / 180.0};
         int aligned_pose_error_persist_count{2};
+        double aligned_pose_error_persist_s{0.500};
         double max_pairing_gap_s{0.100};
+        double ground_alignment_max_lag_s{0.500};
         double paired_local_pv_timeout_s{0.50};
         double paired_pva_reference_grace_periods{3.0};
         double max_paired_pva_dropout_s{0.50};

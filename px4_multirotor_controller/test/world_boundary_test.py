@@ -106,7 +106,8 @@ struct ControllerConfig {
         double max_aligned_position_error_m{0.70};
         double max_aligned_yaw_error_rad{45.0 * 3.14159265358979323846 / 180.0};
         int aligned_pose_error_persist_count{2};
-        double max_pairing_gap_s{0.100}, max_dt_local_pos{0.2};
+        double aligned_pose_error_persist_s{0.500};
+        double max_pairing_gap_s{0.100}, ground_alignment_max_lag_s{0.500}, max_dt_local_pos{0.2};
         double paired_local_pv_timeout_s{0.50};
         double max_velocity_xy{5}, max_velocity_z{2};
         double acc_saturation_xy{6}, acc_saturation_z{4.5}, emergency_acc_xy{10}, emergency_acc_z{8}, state_estimate_unusable_trip_delay{.15};
