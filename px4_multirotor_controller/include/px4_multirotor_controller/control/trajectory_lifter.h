@@ -226,7 +226,7 @@ inline MpcTrajectoryState ingestPositionTarget(const PositionTargetIngress& in,
                                   static_cast<int64_t>(in.receipt_time.toNSec());
         traj.scheduled_lead_s = static_cast<double>(offset_ns) * 1e-9;
     }
-    if (in.steady_receipt_s && (usesPairedPvaTracking(backend) ||
+    if (in.steady_receipt_s && (usesStageEffectiveTime(backend, lift_mode) ||
         (backend == TrackingBackend::PX4_LOCAL && lift_mode == Px4LocalLiftMode::Legacy))) {
         traj.receipt_wall_minus_steady_s = in.receipt_time.toSec() - *in.steady_receipt_s;
         traj.steady_stage_start_s = *in.steady_receipt_s + traj.scheduled_lead_s;
@@ -250,44 +250,57 @@ inline MpcTrajectoryState ingestPositionTarget(const PositionTargetIngress& in,
     return traj;
 }
 
-// Legacy promotes on arrival. SMC and zero-order hold wait until the header.
+// Legacy promotes on arrival. Effective-time backends wait until the header (or steady)
+// activation time and promote every due queued segment in chronological order.
 inline bool promoteTrajectorySample(MpcTrajectoryBuffer& buffer, const Time& now,
                                     TrackingBackend backend, Px4LocalLiftMode lift_mode,
                                     std::optional<double> steady_now_s = std::nullopt) {
-    if (!buffer.hasPending()) {
-        return false;
-    }
-    const auto& pending = buffer.pending();
-    bool use_header = true;
-    if (usesStageEffectiveTime(backend, lift_mode)) {
-        if (pending.planning_time.isZero()) return false;
-        if (steady_now_s && pending.steady_stage_start_s) {
-            // A future header owns activation while its original wall epoch is intact.
-            // The steady projection also bounds activation across a physical clock step.
-            use_header = pending.anchor_steady_on_activation &&
-                std::abs(now.toSec() - *steady_now_s - pending.receipt_wall_minus_steady_s) < 0.1;
-            if (!use_header && Time(*steady_now_s) < Time(*pending.steady_stage_start_s)) return false;
+    bool promoted_any = false;
+    while (buffer.hasPending()) {
+        const auto& pending = buffer.pending();
+        bool use_header = true;
+        if (usesStageEffectiveTime(backend, lift_mode)) {
+            if (pending.planning_time.isZero()) break;
+            if (steady_now_s && pending.steady_stage_start_s) {
+                // A future header owns activation while its original wall epoch is intact.
+                // The steady projection also bounds activation across a physical clock step.
+                use_header = pending.anchor_steady_on_activation &&
+                    std::abs(now.toSec() - *steady_now_s - pending.receipt_wall_minus_steady_s) < 0.1;
+                if (!use_header && Time(*steady_now_s) < Time(*pending.steady_stage_start_s)) break;
+            }
+            if (use_header && now < pending.planning_time) break;
         }
-        if (use_header && now < pending.planning_time) return false;
+        const std::optional<double> old_steady = pending.steady_stage_start_s;
+        if (!buffer.promotePending(pending.planning_time)) break;
+        auto& active = buffer.active();
+        if (active.anchor_steady_on_activation && steady_now_s && use_header) {
+            const double anchored = *steady_now_s - (now - active.planning_time).toSec();
+            const double anchored_offset_s = now.toSec() - *steady_now_s;
+            if (old_steady) {
+                buffer.shiftPendingSteadyStarts(anchored - *old_steady, anchored_offset_s);
+            }
+            active.steady_stage_start_s = anchored;
+            active.receipt_wall_minus_steady_s = anchored_offset_s;
+        }
+        active.anchor_steady_on_activation = false;
+        promoted_any = true;
     }
-    if (!buffer.promotePending(pending.planning_time)) return false;
-    auto& active = buffer.active();
-    if (active.anchor_steady_on_activation && steady_now_s && use_header) {
-        active.steady_stage_start_s = *steady_now_s - (now - active.planning_time).toSec();
-    }
-    active.anchor_steady_on_activation = false;
-    return true;
+    return promoted_any;
 }
 
 // Receipt can precede the next controller tick at an activation boundary.
-// Promote the due segment before replacing the pending slot with a future one.
-inline void cacheTrajectorySample(MpcTrajectoryBuffer& buffer, const MpcTrajectoryState& sample,
+// Promote any due segments first, then enqueue future effective-time segments in order
+// without overwriting an unconsumed earlier future segment.
+inline bool cacheTrajectorySample(MpcTrajectoryBuffer& buffer, const MpcTrajectoryState& sample,
                                   const Time& receipt, const ControllerConfig& config,
                                   std::optional<double> steady_receipt_s = std::nullopt) {
     if (usesStageEffectiveTime(config.tracking_backend, config.px4_local_lift)) {
-        promoteTrajectorySample(buffer, receipt, config.tracking_backend, config.px4_local_lift, steady_receipt_s);
+        promoteTrajectorySample(buffer, receipt, config.tracking_backend, config.px4_local_lift,
+                                steady_receipt_s);
+        return buffer.enqueuePending(sample);
     }
     buffer.cachePending(sample);
+    return true;
 }
 
 struct EffectiveSegmentLift {

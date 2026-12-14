@@ -578,6 +578,10 @@ class PositionDistanceTest(unittest.TestCase):
             self.assertEqual(data.get("safety", {}).get("paired_local_pv_timeout_s"), 0.50, name)
             self.assertNotIn("vrpn_pose_topic", data, name)
             self.assertNotIn("/vrpn_client_node/", text, name)
+        dfbc_cfg = yaml.safe_load((PACKAGE / "config" / "dfbc_local_1m.yaml").read_text())["dfbc"]
+        self.assertEqual(dfbc_cfg.get("position_natural_frequency"), [2.4, 2.4, 2.2])
+        self.assertEqual(dfbc_cfg.get("velocity_integral_gain"), [2.0, 2.0, 0.5])
+        self.assertEqual(dfbc_cfg.get("velocity_integral_limit"), [2.5, 2.5, 1.5])
 
 
 if __name__ == "__main__":

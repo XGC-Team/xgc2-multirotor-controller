@@ -391,6 +391,102 @@ TEST(DfbcAttitudeRateStrategy, DisablesYawAndClampsBodyRates) {
     EXPECT_LE(result.attitude_rate_target.thrust, config.nmpc.normalized_thrust_max);
 }
 
+TEST(DfbcAttitudeRateStrategy, AccumulatesIntegralWithRealElapsedDtAndSaturatesAcceleration) {
+    ControllerConfig config;
+    config.tracking_backend = TrackingBackend::DFBC;
+    config.enable_yaw_control = false;
+    config.nmpc.hover_thrust_enabled = true;
+    config.nmpc.control_period = 0.01;
+    config.nmpc.enable_timing_log = false;
+    config.dfbc.position_natural_frequency = Eigen::Vector3d(2.4, 2.4, 2.2);
+    config.dfbc.position_damping_ratio = Eigen::Vector3d(0.9, 0.9, 1.0);
+    config.dfbc.velocity_integral_gain = Eigen::Vector3d(2.0, 2.0, 0.5);
+    config.dfbc.velocity_integral_limit = Eigen::Vector3d(2.5, 2.5, 1.5);
+    config.safety.acc_saturation_xy = 6.0;
+    config.safety.acc_saturation_z = 4.5;
+
+    DfbcAttitudeRateStrategy strategy;
+    strategy.configure(config);
+    SensorData sensor = makeDfbcSensor();
+    ASSERT_TRUE(strategy.enter(sensor, Time(10.0)));
+
+    auto run_at = [&](double t, double ref_x, TrackingStrategyResult& out) {
+        TrackingStrategyInput in;
+        in.sensor = sensor;
+        in.sensor.hover_thrust_estimate_stamp = t;
+        in.now = Time(t);
+        in.reference = makeDfbcReference();
+        in.reference.position.x() = ref_x;
+        ASSERT_TRUE(strategy.update(in, out)) << out.message;
+    };
+
+    // Tick 0: first update passes dt = 0.0 (no integral jump on tick 0).
+    TrackingStrategyResult r0, r1_20ms, r_gap, r_reset;
+    run_at(10.00, 0.3, r0);
+    // Tick 1 after 20 ms real elapsed time (double nominal 10 ms period) accumulates integral.
+    run_at(10.02, 0.3, r1_20ms);
+    EXPECT_GT(r1_20ms.attitude_rate_target.body_rate_y, r0.attitude_rate_target.body_rate_y + 1e-3);
+
+    // Compare against a fresh 10 ms step to prove actual elapsed dt (20 ms > 10 ms) is used.
+    DfbcAttitudeRateStrategy ref_10ms;
+    ref_10ms.configure(config);
+    ASSERT_TRUE(ref_10ms.enter(sensor, Time(10.0)));
+    TrackingStrategyInput in10;
+    in10.sensor = sensor;
+    in10.reference = makeDfbcReference();
+    in10.reference.position.x() = 0.3;
+    TrackingStrategyResult ref0, ref1;
+    in10.now = Time(10.00);
+    in10.sensor.hover_thrust_estimate_stamp = 10.00;
+    ASSERT_TRUE(ref_10ms.update(in10, ref0));
+    in10.now = Time(10.01);
+    in10.sensor.hover_thrust_estimate_stamp = 10.01;
+    ASSERT_TRUE(ref_10ms.update(in10, ref1));
+    EXPECT_DOUBLE_EQ(r0.attitude_rate_target.body_rate_y, ref0.attitude_rate_target.body_rate_y);
+    EXPECT_GT(r1_20ms.attitude_rate_target.body_rate_y, ref1.attitude_rate_target.body_rate_y + 1e-3);
+
+    // Time gap > 0.2 s skips integration cleanly (integral unchanged vs r1_20ms).
+    run_at(10.50, 0.3, r_gap);
+    EXPECT_NEAR(r_gap.attitude_rate_target.body_rate_y,
+                r1_20ms.attitude_rate_target.body_rate_y, 1e-12);
+
+    // resetState() zeroes integral while keeping entered_ == true.
+    strategy.resetState();
+    run_at(10.51, 0.3, r_reset);
+    EXPECT_NEAR(r_reset.attitude_rate_target.body_rate_y,
+                r0.attitude_rate_target.body_rate_y, 1e-12);
+
+    // Horizontal acceleration saturation (6.0 m/s^2) caps thrust and prevents outward windup.
+    TrackingStrategyResult r_sat, r_after_sat;
+    run_at(10.52, 5.0, r_sat);  // nominal accel_x = 28.8 m/s^2 >> 6.0 m/s^2
+    const double expected_sat_thrust =
+        sensor.hover_thrust_estimate *
+        (std::hypot(config.safety.acc_saturation_xy, config.nmpc.gravity) / config.nmpc.gravity);
+    EXPECT_NEAR(r_sat.attitude_rate_target.thrust, expected_sat_thrust, 1e-6);
+    // Returning to zero error immediately afterwards should have ~0 pitch rate (no windup!).
+    run_at(10.53, 0.0, r_after_sat);
+    EXPECT_NEAR(r_after_sat.attitude_rate_target.body_rate_y, 0.0, 1e-12);
+
+    // Physical steady-clock dt immunity: +4.0 s wall-clock step still integrates exact 10 ms steady dt.
+    strategy.resetState();
+    TrackingStrategyInput phys_in;
+    phys_in.sensor = sensor;
+    phys_in.reference = makeDfbcReference();
+    phys_in.reference.position.x() = 0.3;
+    phys_in.now = Time(10.00);
+    phys_in.sensor.hover_thrust_estimate_stamp = 10.00;
+    phys_in.sensor.current_monotonic_s = 50.00;
+    phys_in.sensor.current_monotonic_time = Time(50.00);
+    TrackingStrategyResult phys0, phys1;
+    ASSERT_TRUE(strategy.update(phys_in, phys0));
+    phys_in.now = Time(14.01);  // +4.01 s wall jump
+    phys_in.sensor.hover_thrust_estimate_stamp = 14.01;
+    phys_in.sensor.current_monotonic_s = 50.01;  // exact 10 ms steady elapsed
+    phys_in.sensor.current_monotonic_time = Time(50.01);
+    ASSERT_TRUE(strategy.update(phys_in, phys1));
+    EXPECT_NEAR(phys1.attitude_rate_target.body_rate_y, ref1.attitude_rate_target.body_rate_y, 1e-12);
+}
+
 TEST(Px4LocalRawStrategy, OutputsPositionVelocityAccelerationAndIgnoresYaw) {
     ControllerConfig config;
     config.tracking_backend = TrackingBackend::PX4_LOCAL;

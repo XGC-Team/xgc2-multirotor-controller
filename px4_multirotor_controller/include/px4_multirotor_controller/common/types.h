@@ -134,6 +134,8 @@ struct ControllerConfig {
         DfbcReferenceSource reference_source{DfbcReferenceSource::TRAJECTORY_CACHE};
         Eigen::Vector3d position_natural_frequency{Eigen::Vector3d(2.0, 2.0, 2.2)};
         Eigen::Vector3d position_damping_ratio{Eigen::Vector3d(0.9, 0.9, 1.0)};
+        Eigen::Vector3d velocity_integral_gain{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d velocity_integral_limit{Eigen::Vector3d::Zero()};
         double tilt_gain{6.0};
         double tilt_rate_damping{1.0};
         double yaw_gain{0.3};
@@ -493,6 +495,7 @@ struct SensorData {
     std::optional<uint64_t> last_paired_local_pv_stamp_ns;
     std::optional<uint64_t> min_paired_local_pv_stamp_ns;
     double current_monotonic_s{0.0};
+    std::optional<Time> current_monotonic_time;
     std::optional<double> last_fcu_connected_rx_s;
     std::optional<double> last_fcu_connected_rx_monotonic_s;
     uint64_t fcu_disconnect_count{0};

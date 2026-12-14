@@ -247,6 +247,9 @@ bool sameActivation(const pmc::reference::AnalyticReference& a,
 struct Totals {
     size_t ticks{0}, setpoints{0}, attitudes{0}, requests{0}, statuses{0}, activations{0},
         solves{0};
+    bool has_first_attitude{false};
+    double first_body_rate_y{0.0};
+    double last_body_rate_y{0.0};
     std::vector<std::string> states;  // the flight states in the order they were entered
 };
 
@@ -290,7 +293,7 @@ void replay(const std::vector<Record>& records, const std::string& module_config
         }
         if (reasons)
             ASSERT_EQ(host.step(reasons), XGC2_OK) << "tick " << k;
-        const std::vector<OutputEvent> handled = node.update(now.toSec());
+        const std::vector<OutputEvent> handled = node.update(now);
         const Expected want = expectedOutputs(handled, now);
         // A solve requested in this tick is done by the module's worker: wait for its wake, so its
         // result is posted before the next update, as the inline solve's is.
@@ -340,6 +343,13 @@ void replay(const std::vector<Record>& records, const std::string& module_config
 
         totals.setpoints += setpoints.size();
         totals.attitudes += attitudes.size();
+        for (const auto& att : attitudes) {
+            if (!totals.has_first_attitude) {
+                totals.has_first_attitude = true;
+                totals.first_body_rate_y = att.body_rate[1];
+            }
+            totals.last_body_rate_y = att.body_rate[1];
+        }
         totals.requests += requests.size();
         totals.statuses += statuses.size();
         totals.activations += activations.size();
@@ -437,6 +447,43 @@ TEST(ControllerModuleParity, ScriptedFlightWithDfbcTracking) {
     EXPECT_EQ(t.states.back(), "Custom1");
     EXPECT_EQ(t.activations, 1U);
     EXPECT_GT(t.attitudes, 100U);
+}
+
+TEST(ControllerModuleParity, ScriptedFlightWithDfbcOptionAIntegralTracking) {
+    // Offset the scripted hold reference in +X so DFBC Option A's cascaded velocity integral
+    // actively accumulates across ticks while matching ControllerModule and NodePath bit-for-bit.
+    std::vector<Record> records = controller_replay::scriptedFlight({});
+    for (auto& rec : records) {
+        if (rec.kind == controller_replay::kActiveAnalytic) {
+            auto ref = controller_replay::decode<
+                multirotor_reference_trajectory_msgs::AnalyticReference>(rec.data);
+            ref.origin.position.x = 0.25;
+            ref.params = {0.25, 0.0, 1.5};
+            rec.data = controller_replay::encode(ref);
+        }
+    }
+    const std::string module_cfg =
+        "{\"world_boundary_json\": \"null\", \"skip_takeoff_init_disarm\": true, "
+        "\"takeoff_altitude\": 1.5, \"acc_saturation_xy\": 6.0, \"acc_saturation_z\": 4.5, "
+        "\"tracking_backend\": \"dfbc\", "
+        "\"dfbc\": {\"position_natural_frequency\": [2.4, 2.4, 2.2], "
+        "\"velocity_integral_gain\": [2.0, 2.0, 0.5], "
+        "\"velocity_integral_limit\": [2.5, 2.5, 1.5]}}";
+    pmc::ControllerConfig oracle = scriptedOracle(pmc::TrackingBackend::DFBC);
+    oracle.safety.acc_saturation_xy = 6.0;
+    oracle.safety.acc_saturation_z = 4.5;
+    oracle.dfbc.position_natural_frequency = Eigen::Vector3d(2.4, 2.4, 2.2);
+    oracle.dfbc.velocity_integral_gain = Eigen::Vector3d(2.0, 2.0, 0.5);
+    oracle.dfbc.velocity_integral_limit = Eigen::Vector3d(2.5, 2.5, 1.5);
+
+    Totals t;
+    replay(records, module_cfg, oracle, t);
+    ASSERT_FALSE(t.states.empty());
+    EXPECT_EQ(t.states.back(), "Custom1");
+    EXPECT_EQ(t.activations, 1U);
+    EXPECT_GT(t.attitudes, 100U);
+    ASSERT_TRUE(t.has_first_attitude);
+    EXPECT_GT(t.last_body_rate_y, t.first_body_rate_y + 0.05);
 }
 
 TEST(ControllerModuleParity, ScriptedFlightWithNmpcTrackingSolvedOnTheWorkerThread) {

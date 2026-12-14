@@ -370,6 +370,10 @@ add_library(px4_multirotor_controller_uav_nmpc_runtime
 set_target_properties(px4_multirotor_controller_uav_nmpc_runtime PROPERTIES INCLUDE_DIRECTORIES "")
 get_target_property(MULTIROTOR_STATE_MACHINE_INCLUDE_DIRS
   xgc2_state_machine::state_machine INTERFACE_INCLUDE_DIRECTORIES)
+if(XGC2_MATH_INCLUDE_OVERRIDE)
+  target_include_directories(px4_multirotor_controller_uav_nmpc_runtime BEFORE PRIVATE
+    "${XGC2_MATH_INCLUDE_OVERRIDE}")
+endif()
 target_include_directories(px4_multirotor_controller_uav_nmpc_runtime BEFORE PRIVATE
   ${MULTIROTOR_PRIVATE_GENERATED_INCLUDE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -652,6 +656,10 @@ if(CATKIN_ENABLE_TESTING)
   )
   if(TARGET px4_multirotor_controller_nmpc_event_runtime_test)
     multirotor_prefer_devel_runtime(px4_multirotor_controller_nmpc_event_runtime_test)
+    if(XGC2_MATH_INCLUDE_OVERRIDE)
+      target_include_directories(px4_multirotor_controller_nmpc_event_runtime_test BEFORE PRIVATE
+        "${XGC2_MATH_INCLUDE_OVERRIDE}")
+    endif()
     target_include_directories(px4_multirotor_controller_nmpc_event_runtime_test
       BEFORE PRIVATE
       ${MULTIROTOR_PRIVATE_GENERATED_INCLUDE_DIR}
@@ -853,6 +861,9 @@ endif()
 # directory declarations. Apply the selected runtime last so every target
 # sees that runtime's headers before the image's older installed headers,
 # while keeping this package's own headers ahead of any installed prefix.
+if(XGC2_MATH_INCLUDE_OVERRIDE)
+  include_directories(BEFORE "${XGC2_MATH_INCLUDE_OVERRIDE}")
+endif()
 include_directories(BEFORE ${MULTIROTOR_HOVER_RUNTIME_INCLUDE_DIRS})
 include_directories(BEFORE
   ${MULTIROTOR_PRIVATE_GENERATED_INCLUDE_DIR}

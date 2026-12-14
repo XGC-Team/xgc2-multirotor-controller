@@ -34,9 +34,11 @@ class DroneController {
     ~DroneController();
 
     // 主更新循环（由ROS节点在每个控制周期调用）
-    // current_time: 当前时间戳（秒），用于频率控制
+    // current_time: 当前时间戳（秒或精确 Time），用于频率控制
+    bool update(const Time& current_time);
     bool update(double current_time);
     std::optional<double> nextWake() const;
+    std::optional<uint64_t> nextWakeNs() const;
 
     bool postCommand(FlightCommand command, double receipt_sec);
     void onFreshImu();
@@ -132,6 +134,24 @@ class DroneController {
 
     // MPC轨迹状态访问接口（供 Custom1State 使用）
     // 独立于状态机内部的 setpoint，用于连续轨迹生成
+    struct Custom1ExitFence {
+        Time domain_time{};
+        std::optional<double> steady_time_s;
+        bool active{false};
+    };
+    void recordCustom1Exit(const Time& domain_time,
+                           std::optional<double> steady_time_s = std::nullopt) {
+        custom1_exit_fence_.domain_time = domain_time;
+        custom1_exit_fence_.steady_time_s = steady_time_s;
+        custom1_exit_fence_.active = true;
+    }
+    void clearCustom1ExitFence() {
+        custom1_exit_fence_ = Custom1ExitFence{};
+    }
+    const Custom1ExitFence& custom1ExitFence() const {
+        return custom1_exit_fence_;
+    }
+
     MpcTrajectoryBuffer& mpcTrajectoryBuffer() {
         return mpc_trajectory_buffer_;
     }
@@ -154,6 +174,19 @@ class DroneController {
     // 获取当前时间（供State对象使用）
     double getCurrentTime() const {
         return current_time_;
+    }
+    Time getCurrentTimeExact() const {
+        return current_time_exact_;
+    }
+    std::optional<Time> currentMonotonicTimeExact() const {
+        if (sensor_data_.current_monotonic_time &&
+            sensor_data_.current_monotonic_time->toSec() == sensor_data_.current_monotonic_s) {
+            return sensor_data_.current_monotonic_time;
+        }
+        if (sensor_data_.current_monotonic_s > 0.0) {
+            return Time(sensor_data_.current_monotonic_s);
+        }
+        return std::nullopt;
     }
 
     // Physical elapsed intervals follow the receipt clock. Simulated intervals
@@ -240,9 +273,11 @@ class DroneController {
     Setpoint setpoint_;              // 状态机内部使用的 setpoint（状态间共享）
     AttitudeRateTarget attitude_rate_target_;  // 状态机输出的 body-rate + thrust
     MpcTrajectoryBuffer mpc_trajectory_buffer_;
+    Custom1ExitFence custom1_exit_fence_;
     ActiveTrajectoryCache active_trajectory_cache_;
     NmpcResultBuffer nmpc_result_buffer_;
     double current_time_{0.0};  // 当前时间戳（秒）
+    Time current_time_exact_{}; // 精确纳秒当前时间戳（避免 UTC 纪元下 double 舍入丢失 ~100 ns）
     bool custom1_requested_{false};
     std::optional<Eigen::Vector3d> handoff_hover_position_;
     YawReferenceSmoother yaw_smoother_;

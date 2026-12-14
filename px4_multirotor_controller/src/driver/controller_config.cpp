@@ -269,6 +269,10 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
         parameters, "dfbc/position_natural_frequency", config.dfbc.position_natural_frequency);
     config.dfbc.position_damping_ratio = getVector3Param(parameters, "dfbc/position_damping_ratio",
                                                          config.dfbc.position_damping_ratio);
+    config.dfbc.velocity_integral_gain = getVector3Param(
+        parameters, "dfbc/velocity_integral_gain", config.dfbc.velocity_integral_gain);
+    config.dfbc.velocity_integral_limit = getVector3Param(
+        parameters, "dfbc/velocity_integral_limit", config.dfbc.velocity_integral_limit);
     parameters.param("dfbc/tilt_gain", config.dfbc.tilt_gain, config.dfbc.tilt_gain);
     parameters.param("dfbc/tilt_rate_damping", config.dfbc.tilt_rate_damping,
                      config.dfbc.tilt_rate_damping);
@@ -496,6 +500,18 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
                         "[DroneRosNode] Invalid dfbc/position_damping_ratio; using [0.9 0.9 1.0]");
         config.dfbc.position_damping_ratio = Eigen::Vector3d(0.9, 0.9, 1.0);
     }
+    if (!config.dfbc.velocity_integral_gain.array().isFinite().all() ||
+        (config.dfbc.velocity_integral_gain.array() < 0.0).any()) {
+        parameters.logf(
+            true, "[DroneRosNode] Invalid dfbc/velocity_integral_gain; using [0.0 0.0 0.0]");
+        config.dfbc.velocity_integral_gain = Eigen::Vector3d::Zero();
+    }
+    if (!config.dfbc.velocity_integral_limit.array().isFinite().all() ||
+        (config.dfbc.velocity_integral_limit.array() < 0.0).any()) {
+        parameters.logf(
+            true, "[DroneRosNode] Invalid dfbc/velocity_integral_limit; using [0.0 0.0 0.0]");
+        config.dfbc.velocity_integral_limit = Eigen::Vector3d::Zero();
+    }
     if (!std::isfinite(config.dfbc.tilt_gain) || config.dfbc.tilt_gain <= 0.0) {
         parameters.logf(true, "[DroneRosNode] Invalid dfbc/tilt_gain; using 6.000");
         config.dfbc.tilt_gain = 6.0;
@@ -578,14 +594,19 @@ ControllerConfig readControllerConfig(const ControllerParameters& parameters,
             false,
             "[DroneRosNode] UAV DFBC attitude-rate: dt=%.3f gravity=%.4f hover=required "
             "thrust_norm=[%.2f, %.2f] body_rate_max=[roll_pitch %.2f yaw %.2f] "
-            "wn=[%.2f %.2f %.2f] zeta=[%.2f %.2f %.2f] tilt_gain=%.2f yaw_gain=%.2f "
+            "wn=[%.2f %.2f %.2f] zeta=[%.2f %.2f %.2f] ki=[%.2f %.2f %.2f] ki_lim=[%.2f %.2f %.2f] "
+            "acc_sat=[%.2f %.2f] tilt_gain=%.2f yaw_gain=%.2f "
             "feedforward=%s accel_fix=%s gain=[%.2f %.2f %.2f] limit=[%.2f %.2f %.2f] tau=%.3f",
             config.nmpc.control_period, config.nmpc.gravity, config.nmpc.normalized_thrust_min,
             config.nmpc.normalized_thrust_max, config.nmpc.max_roll_pitch_body_rate,
             config.nmpc.max_yaw_body_rate, config.dfbc.position_natural_frequency.x(),
             config.dfbc.position_natural_frequency.y(), config.dfbc.position_natural_frequency.z(),
             config.dfbc.position_damping_ratio.x(), config.dfbc.position_damping_ratio.y(),
-            config.dfbc.position_damping_ratio.z(), config.dfbc.tilt_gain, config.dfbc.yaw_gain,
+            config.dfbc.position_damping_ratio.z(), config.dfbc.velocity_integral_gain.x(),
+            config.dfbc.velocity_integral_gain.y(), config.dfbc.velocity_integral_gain.z(),
+            config.dfbc.velocity_integral_limit.x(), config.dfbc.velocity_integral_limit.y(),
+            config.dfbc.velocity_integral_limit.z(), config.safety.acc_saturation_xy,
+            config.safety.acc_saturation_z, config.dfbc.tilt_gain, config.dfbc.yaw_gain,
             config.dfbc.use_body_rate_feedforward ? "true" : "false",
             config.dfbc.acceleration_correction_enabled ? "true" : "false",
             config.dfbc.acceleration_correction_gain.x(),

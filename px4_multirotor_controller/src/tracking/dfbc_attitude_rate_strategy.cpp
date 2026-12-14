@@ -34,7 +34,45 @@ void DfbcAttitudeRateStrategy::configure(const ControllerConfig& config) {
     dfbc_config.acceleration_correction_gain = config.dfbc.acceleration_correction_gain;
     dfbc_config.acceleration_correction_limit = config.dfbc.acceleration_correction_limit;
     dfbc_config.acceleration_correction_filter_tau = config.dfbc.acceleration_correction_filter_tau;
-    controller_.configure(dfbc_config);
+    dfbc_config.velocity_integral_gain = config.dfbc.velocity_integral_gain;
+    dfbc_config.velocity_integral_limit = config.dfbc.velocity_integral_limit;
+    dfbc_config.max_horizontal_acceleration =
+        (std::isfinite(config.safety.acc_saturation_xy) && config.safety.acc_saturation_xy > 0.0)
+            ? config.safety.acc_saturation_xy
+            : 0.0;
+    dfbc_config.max_vertical_acceleration =
+        (std::isfinite(config.safety.acc_saturation_z) && config.safety.acc_saturation_z > 0.0)
+            ? config.safety.acc_saturation_z
+            : 0.0;
+    const auto& current = controller_.config();
+    const bool geometric_changed =
+        !configured_ ||
+        dfbc_config.position_natural_frequency != current.position_natural_frequency ||
+        dfbc_config.position_damping_ratio != current.position_damping_ratio ||
+        dfbc_config.tilt_gain != current.tilt_gain ||
+        dfbc_config.tilt_rate_damping != current.tilt_rate_damping ||
+        dfbc_config.yaw_gain != current.yaw_gain ||
+        dfbc_config.yaw_rate_damping != current.yaw_rate_damping ||
+        dfbc_config.gravity != current.gravity ||
+        dfbc_config.min_specific_thrust != current.min_specific_thrust ||
+        dfbc_config.use_body_rate_feedforward != current.use_body_rate_feedforward ||
+        dfbc_config.enable_yaw_control != current.enable_yaw_control ||
+        dfbc_config.acceleration_correction_enabled != current.acceleration_correction_enabled ||
+        dfbc_config.acceleration_correction_gain != current.acceleration_correction_gain ||
+        dfbc_config.acceleration_correction_limit != current.acceleration_correction_limit ||
+        dfbc_config.acceleration_correction_filter_tau !=
+            current.acceleration_correction_filter_tau ||
+        dfbc_config.velocity_integral_gain != current.velocity_integral_gain ||
+        dfbc_config.velocity_integral_limit != current.velocity_integral_limit ||
+        dfbc_config.max_horizontal_acceleration != current.max_horizontal_acceleration ||
+        dfbc_config.max_vertical_acceleration != current.max_vertical_acceleration;
+    if (geometric_changed) {
+        controller_.configure(dfbc_config);
+        has_last_update_time_ = false;
+        last_update_used_steady_ = false;
+        last_update_time_ = Time();
+        configured_ = true;
+    }
 }
 
 bool DfbcAttitudeRateStrategy::enter(const SensorData& sensor, const Time& now) {
@@ -44,14 +82,21 @@ bool DfbcAttitudeRateStrategy::enter(const SensorData& sensor, const Time& now) 
     }
     entered_ = true;
     last_log_time_ = Time();
-    controller_.reset();
+    resetState();
     PMC_LOG_INFO("[DfbcAttitudeRateStrategy] DFBC attitude-rate tracking started");
     return true;
 }
 
 void DfbcAttitudeRateStrategy::exit() {
     entered_ = false;
+    resetState();
+}
+
+void DfbcAttitudeRateStrategy::resetState() {
     controller_.reset();
+    has_last_update_time_ = false;
+    last_update_used_steady_ = false;
+    last_update_time_ = Time();
 }
 
 bool DfbcAttitudeRateStrategy::update(const TrackingStrategyInput& input,
@@ -72,10 +117,30 @@ bool DfbcAttitudeRateStrategy::update(const TrackingStrategyInput& input,
         return false;
     }
 
+    const bool use_steady_dt =
+        std::isfinite(input.sensor.current_monotonic_s) && input.sensor.current_monotonic_s > 0.0;
+    Time dt_clock = input.now;
+    if (use_steady_dt) {
+        if (input.sensor.current_monotonic_time &&
+            input.sensor.current_monotonic_time->toSec() == input.sensor.current_monotonic_s) {
+            dt_clock = *input.sensor.current_monotonic_time;
+        } else {
+            dt_clock = Time(input.sensor.current_monotonic_s);
+        }
+    }
+    double elapsed_dt = 0.0;
+    if (has_last_update_time_ && last_update_used_steady_ == use_steady_dt &&
+        dt_clock > last_update_time_) {
+        const double raw_dt = (dt_clock - last_update_time_).toSec();
+        if (std::isfinite(raw_dt) && raw_dt > 0.0 && raw_dt <= 0.2) {
+            elapsed_dt = raw_dt;
+        }
+    }
+
     xgc2_math::control::DfbcGeometricInput dfbc_input;
     dfbc_input.current = current;
     dfbc_input.reference = flatReference(input.reference);
-    dfbc_input.dt = period();
+    dfbc_input.dt = elapsed_dt;
     dfbc_input.has_measured_acceleration =
         measuredAcceleration(input.sensor, input.now, dfbc_input.measured_acceleration);
     const auto dfbc_output = controller_.compute(dfbc_input);
@@ -97,6 +162,9 @@ bool DfbcAttitudeRateStrategy::update(const TrackingStrategyInput& input,
     result.attitude_rate_target.body_rate_z = config_.enable_yaw_control ? body_rate.z() : 0.0;
     result.attitude_rate_target.thrust = normalized_thrust;
     result.success = true;
+    last_update_time_ = dt_clock;
+    last_update_used_steady_ = use_steady_dt;
+    has_last_update_time_ = true;
 
     if (config_.nmpc.enable_timing_log &&
         (last_log_time_.isZero() ||
@@ -104,13 +172,15 @@ bool DfbcAttitudeRateStrategy::update(const TrackingStrategyInput& input,
         PMC_LOG_INFO(
             "[DfbcAttitudeRateStrategy] thrust=%.3f thrust_norm=%.3f "
             "omega_cmd=[%.3f %.3f %.3f] e_p=[%.3f %.3f %.3f] "
-            "e_v=[%.3f %.3f %.3f] e_tilt=[%.3f %.3f %.3f] e_yaw=%.3f",
+            "e_v=[%.3f %.3f %.3f] u_i=[%.3f %.3f %.3f] e_tilt=[%.3f %.3f %.3f] e_yaw=%.3f",
             dfbc_output.specific_thrust, normalized_thrust, body_rate.x(), body_rate.y(),
             body_rate.z(), dfbc_output.position_error.x(), dfbc_output.position_error.y(),
             dfbc_output.position_error.z(), dfbc_output.velocity_error.x(),
             dfbc_output.velocity_error.y(), dfbc_output.velocity_error.z(),
-            dfbc_output.thrust_direction_error.x(), dfbc_output.thrust_direction_error.y(),
-            dfbc_output.thrust_direction_error.z(), dfbc_output.yaw_error);
+            dfbc_output.velocity_integral.x(), dfbc_output.velocity_integral.y(),
+            dfbc_output.velocity_integral.z(), dfbc_output.thrust_direction_error.x(),
+            dfbc_output.thrust_direction_error.y(), dfbc_output.thrust_direction_error.z(),
+            dfbc_output.yaw_error);
         if (dfbc_output.acceleration_correction_active) {
             PMC_LOG_INFO(
                 "[DfbcAttitudeRateStrategy] accel_fix a_nom=[%.3f %.3f %.3f] "

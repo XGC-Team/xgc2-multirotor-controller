@@ -28,6 +28,10 @@ void limitCommandAcceleration(Setpoint& out, const ControllerConfig& config) {
     if (config.safety.acc_saturation_z > 0.0)
         out.az = std::clamp(out.az, -config.safety.acc_saturation_z, config.safety.acc_saturation_z);
 }
+
+uint64_t periodToNs(double period_s) {
+    return static_cast<uint64_t>(std::llround(std::max(1.0e-3, period_s) * 1e9));
+}
 }  // namespace
 
 Custom1State::Custom1State(DroneController& controller) : controller_(controller) {}
@@ -36,9 +40,53 @@ double Custom1State::plannerNow(double domain_now_s) const {
     return use_steady_planner_clock_ ? controller_.getSensorData().current_monotonic_s : domain_now_s;
 }
 
+Time Custom1State::plannerNowTime(const Time& domain_now) const {
+    if (use_steady_planner_clock_) {
+        if (const auto mono = controller_.currentMonotonicTimeExact()) {
+            return *mono;
+        }
+    }
+    return domain_now;
+}
+
+Time Custom1State::plannerStageTime(const Time& domain_now) const {
+    if (use_steady_planner_clock_) {
+        const double mono = controller_.getSensorData().current_monotonic_s;
+        return mono > 0.0 ? Time(mono) : domain_now;
+    }
+    return domain_now;
+}
+
 double Custom1State::plannerWake(double planner_due_s, double domain_now_s) const {
     if (!use_steady_planner_clock_) return planner_due_s;
     return controllerDueAt(domain_now_s, std::max(0.0, planner_due_s - plannerNow(domain_now_s)));
+}
+
+uint64_t Custom1State::plannerWakeNs(uint64_t planner_due_ns, const Time& domain_now) const {
+    if (!use_steady_planner_clock_) {
+        return planner_due_ns;
+    }
+    const uint64_t planner_now_ns = plannerNowTime(domain_now).toNSec();
+    const uint64_t remaining_ns =
+        planner_due_ns > planner_now_ns ? (planner_due_ns - planner_now_ns) : 0ULL;
+    return domain_now.toNSec() + remaining_ns;
+}
+
+uint64_t Custom1State::publishDueNs(const Time& domain_now) const {
+    const uint64_t now_ns = plannerNowTime(domain_now).toNSec();
+    const uint64_t period_ns = periodToNs(controller_.custom1PublishPeriod());
+    const uint64_t planner_due_ns =
+        (!has_published_ || now_ns < last_publish_ns_) ? period_ns : (last_publish_ns_ + period_ns);
+    return plannerWakeNs(planner_due_ns, domain_now);
+}
+
+uint64_t Custom1State::synchronousDueNs(const Time& domain_now, double period) const {
+    const uint64_t now_ns = plannerNowTime(domain_now).toNSec();
+    const uint64_t period_ns = periodToNs(period);
+    if (!has_published_ || now_ns < last_publish_ns_) {
+        return domain_now.toNSec() > 0ULL ? domain_now.toNSec() : period_ns;
+    }
+    return plannerWakeNs(last_publish_ns_ + period_ns, domain_now);
 }
 
 void Custom1State::syncPlannerClockDomain(double current_time) {
@@ -54,7 +102,7 @@ void Custom1State::syncPlannerClockDomain(double current_time) {
         const double elapsed_s = std::max(0.0, current_time - acquisition_start_s_);
         use_steady_planner_clock_ = true;
         acquisition_start_s_ = mono - elapsed_s;
-        last_publish_time_ = 0.0;
+        resetPublishSchedule();
     }
     if (admitted_pending_time_.isZero() && usesPairedPvaTracking(config.tracking_backend) &&
         buffer.hasPending() && buffer.pending().scheduled_lead_s > 0.0 &&
@@ -87,23 +135,24 @@ double Custom1State::acquisitionDeadline(const ControllerConfig& config) const {
 }
 
 std::optional<double> Custom1State::nextWake() const {
+    const auto ns = nextWakeNs();
+    if (!ns) return std::nullopt;
+    return Time().fromNSec(*ns).toSecAtOrAfter();
+}
+
+std::optional<uint64_t> Custom1State::nextWakeNs() const {
     const auto config = controller_.getConfig();
+    const Time domain_now = controller_.getCurrentTimeExact();
     const double now_sec = controller_.getCurrentTime();
-    const Time now(now_sec);
+    const Time stage_now = plannerStageTime(domain_now);
     const auto& buffer = controller_.mpcTrajectoryBuffer();
     const auto& sample = buffer.active();
-    std::optional<double> due;
-    const auto include = [&](std::optional<double> candidate) {
-        due = earlierDeadline(due, candidate);
+    std::optional<uint64_t> due;
+    const auto include_ns = [&](std::optional<uint64_t> candidate) {
+        if (candidate && (!due || *candidate < *due)) due = candidate;
     };
-    const auto publish_due = [&] {
-        return plannerWake(controllerDueAt(last_publish_time_, controller_.custom1PublishPeriod()), now_sec);
-    };
-    const auto synchronous_due = [&](double period) {
-        period = std::max(1.0e-3, period);
-        if (last_publish_time_ <= 0.0)
-            return now_sec > 0.0 ? now_sec : controllerDueAt(now_sec, period);
-        return controllerDueAt(last_publish_time_, period);
+    const auto include_sec = [&](std::optional<double> candidate) {
+        if (candidate) include_ns(controllerClockWakeNs(*candidate));
     };
 
     const auto& sensor = controller_.getSensorData();
@@ -115,10 +164,11 @@ std::optional<double> Custom1State::nextWake() const {
         const auto& pending = buffer.pending();
         if (use_steady_planner_clock_ && pending.steady_stage_start_s &&
             (!pending.anchor_steady_on_activation ||
-             std::abs(now_sec - plannerNow(now_sec) - pending.receipt_wall_minus_steady_s) >= 0.1))
-            include(plannerWake(*pending.steady_stage_start_s, now_sec));
-        else
-            include(pending.planning_time.toSecAtOrAfter());
+             std::abs(now_sec - plannerNow(now_sec) - pending.receipt_wall_minus_steady_s) >= 0.1)) {
+            include_ns(plannerWakeNs(Time(*pending.steady_stage_start_s).toNSec(), domain_now));
+        } else {
+            include_ns(pending.planning_time.toNSec());
+        }
     }
     const bool bounded_grace = usesPairedPvaTracking(config.tracking_backend) ||
         (config.tracking_backend == TrackingBackend::PX4_LOCAL &&
@@ -136,14 +186,14 @@ std::optional<double> Custom1State::nextWake() const {
             const auto stage = activeStage();
             if (stage.is_valid) {
                 const Time expires = stage.planning_time + Duration().fromNSec(period_ns + 1);
-                if (Time(plannerNow(now_sec)) < expires)
-                    include(plannerWake(expires.toSecAtOrAfter(), now_sec));
+                if (stage_now < expires)
+                    include_ns(plannerWakeNs(expires.toNSec(), domain_now));
             }
         }
     }
 
     if (usesPairedPvaTracking(config.tracking_backend)) {
-        include(publish_due());
+        include_ns(publishDueNs(domain_now));
         if (tracking_armed_ && pair_fresh && sensor.paired_local_pv.has_value()) {
             if (sensor.current_monotonic_s > 0.0 &&
                 sensor.paired_local_pv->pair_receipt_monotonic_s > 0.0) {
@@ -151,93 +201,99 @@ std::optional<double> Custom1State::nextWake() const {
                     sensor.current_monotonic_s - sensor.paired_local_pv->pair_receipt_monotonic_s;
                 const double remaining =
                     std::max(0.0, config.safety.paired_local_pv_timeout_s - age_mono);
-                include(controllerStrictDueAt(now_sec, remaining));
+                include_sec(controllerStrictDueAt(now_sec, remaining));
             } else {
-                include(controllerStrictDueAt(sensor.paired_local_pv->rx_s,
-                                              config.safety.paired_local_pv_timeout_s));
+                include_sec(controllerStrictDueAt(sensor.paired_local_pv->rx_s,
+                                                  config.safety.paired_local_pv_timeout_s));
             }
         }
         if (reference_dropout_since_ >= 0.0 && !reference_finish_event_posted_) {
-            include(plannerWake(controllerDueAt(reference_dropout_since_,
-                                                config.safety.max_paired_pva_dropout_s), now_sec));
+            include_sec(plannerWake(controllerDueAt(reference_dropout_since_,
+                                                    config.safety.max_paired_pva_dropout_s),
+                                    now_sec));
         }
         if (!tracking_armed_) {
-            include(trajectory_wait_log_timer_.dueAt(1.0));
+            include_sec(trajectory_wait_log_timer_.dueAt(1.0));
             if (!reference_finish_event_posted_) {
-                include(plannerWake(acquisitionDeadline(config), now_sec));
+                include_sec(plannerWake(acquisitionDeadline(config), now_sec));
             }
         }
         return due;
     }
     if (config.tracking_backend == TrackingBackend::PX4_LOCAL) {
-        include(publish_due());
+        include_ns(publishDueNs(domain_now));
         if (config.px4_local_lift == Px4LocalLiftMode::Legacy) {
             if (reference_dropout_since_ >= 0.0 && !reference_finish_event_posted_)
-                include(plannerWake(controllerDueAt(reference_dropout_since_, config.safety.max_paired_pva_dropout_s), now_sec));
+                include_sec(plannerWake(controllerDueAt(reference_dropout_since_,
+                                                        config.safety.max_paired_pva_dropout_s),
+                                        now_sec));
             if (!tracking_armed_ && !reference_finish_event_posted_)
-                include(plannerWake(acquisitionDeadline(config), now_sec));
+                include_sec(plannerWake(acquisitionDeadline(config), now_sec));
         }
         return due;
     }
     if (config.tracking_backend == TrackingBackend::SMC) {
-        const bool ready = stageWindowOpen(sample, now, config.planning_period) &&
-                           smcWorldPvaAvailable(sample.type_mask, sample.coordinate_frame) &&
-                           passThroughMayTakeSetpoint(sample, hover_x_, hover_y_, hover_z_,
+        const auto stage = activeStage();
+        const bool ready = stageWindowOpen(stage, stage_now, config.planning_period) &&
+                           smcWorldPvaAvailable(stage.type_mask, stage.coordinate_frame) &&
+                           passThroughMayTakeSetpoint(stage, hover_x_, hover_y_, hover_z_,
                                                       config.nmpc.plan_hover_xy_tol,
                                                       config.nmpc.plan_hover_z_tol, tracking_armed_);
         if (ready && sync_strategy_entered_)
-            include(synchronous_due(config.nmpc.control_period));
+            include_ns(synchronousDueNs(domain_now, config.nmpc.control_period));
         else
-            include(publish_due());
+            include_ns(publishDueNs(domain_now));
         if (!ready && !tracking_armed_ && !tracking_position_held_)
-            include(trajectory_wait_log_timer_.dueAt(1.0));
+            include_sec(trajectory_wait_log_timer_.dueAt(1.0));
         return due;
     }
     if (config.tracking_backend == TrackingBackend::DFBC) {
         const bool streaming = config.dfbc.reference_source == DfbcReferenceSource::PLANNER_SETPOINT;
+        const auto stage = streaming ? activeStage() : sample;
         const bool ready = streaming
-            ? stageWindowOpen(sample, now, config.planning_period) &&
-                  smcWorldPvaAvailable(sample.type_mask, sample.coordinate_frame) &&
-                  passThroughMayTakeSetpoint(sample, hover_x_, hover_y_, hover_z_,
+            ? stageWindowOpen(stage, stage_now, config.planning_period) &&
+                  smcWorldPvaAvailable(stage.type_mask, stage.coordinate_frame) &&
+                  passThroughMayTakeSetpoint(stage, hover_x_, hover_y_, hover_z_,
                                              config.nmpc.plan_hover_xy_tol,
                                              config.nmpc.plan_hover_z_tol, tracking_armed_)
             : controller_.activeTrajectoryCache().valid();
         if (ready) {
-            include(synchronous_due(dfbc_strategy_.period()));
+            include_ns(synchronousDueNs(domain_now, dfbc_strategy_.period()));
             if (!streaming)
-                include(controller_.activeTrajectoryCache().nextTimeRemainingAtMost(
-                    now, std::max(1.0e-3, dfbc_strategy_.period()) + 1.0e-6));
+                include_sec(controller_.activeTrajectoryCache().nextTimeRemainingAtMost(
+                    domain_now, std::max(1.0e-3, dfbc_strategy_.period()) + 1.0e-6));
         } else {
-            include(publish_due());
-            if (!streaming) include(nmpc_wait_log_timer_.dueAt(1.0));
+            include_ns(publishDueNs(domain_now));
+            if (!streaming) include_sec(nmpc_wait_log_timer_.dueAt(1.0));
         }
         return due;
     }
 
     if (request_in_flight_)
-        include(controllerStrictDueAt(request_deadline_, 0.0));
+        include_sec(controllerStrictDueAt(request_deadline_, 0.0));
     if (!controller_.activeTrajectoryCache().valid()) {
-        include(publish_due());
-        include(nmpc_wait_log_timer_.dueAt(1.0));
+        include_ns(publishDueNs(domain_now));
+        include_sec(nmpc_wait_log_timer_.dueAt(1.0));
         return due;
     }
     const double span = config.nmpc.prediction_horizon /
                         static_cast<double>(UavNmpcSolver::horizonSteps()) *
                         static_cast<double>(UavNmpcSolver::horizonSteps() + 1);
-    include(controller_.activeTrajectoryCache().nextTimeRemainingAtMost(now, span + 1.0e-6));
+    include_sec(controller_.activeTrajectoryCache().nextTimeRemainingAtMost(domain_now, span + 1.0e-6));
     if (last_success_time_ > 0.0 && config.nmpc.result_timeout > 0.0) {
         const double stale = controllerStrictDueAt(last_success_time_, config.nmpc.result_timeout);
         if (now_sec < stale) {
-            include(stale);
+            include_sec(stale);
         } else {
-            include(publish_due());
-            include(controller_.nmpcStaleOutputLogTimer().dueAt(1.0));
+            include_ns(publishDueNs(domain_now));
+            include_sec(controller_.nmpcStaleOutputLogTimer().dueAt(1.0));
         }
     }
     if (!request_in_flight_) {
-        include(last_request_time_ <= 0.0
-                    ? (now_sec > 0.0 ? now_sec : controllerDueAt(now_sec, config.nmpc.control_period))
-                    : controllerDueAt(last_request_time_, config.nmpc.control_period));
+        include_sec(last_request_time_ <= 0.0
+                        ? (now_sec > 0.0 ? now_sec
+                                         : controllerDueAt(now_sec, config.nmpc.control_period))
+                        : controllerDueAt(last_request_time_, config.nmpc.control_period));
     }
     return due;
 }
@@ -246,6 +302,7 @@ void Custom1State::onEnter() {
     const auto& config = controller_.getConfig();
     controller_.clearCustom1Request();
     controller_.clearHandoffHoverPosition();
+    const Time domain_now = controller_.getCurrentTimeExact();
     command_time_ = controller_.getCurrentTime();
     admitted_pending_time_ = Time{};
     const auto& buffer = controller_.mpcTrajectoryBuffer();
@@ -271,7 +328,7 @@ void Custom1State::onEnter() {
     last_request_time_ = 0.0;
     request_deadline_ = 0.0;
     last_success_time_ = 0.0;
-    last_publish_time_ = 0.0;
+    resetPublishSchedule();
     consecutive_failures_ = 0;
     reference_finish_event_posted_ = false;
     sync_strategy_entered_ = false;
@@ -319,7 +376,7 @@ void Custom1State::onEnter() {
         controller_.logInfo(
             "[Custom1State] Custom1 latched for paired PVA tracking; holding hover until aligned "
             "effective PVA and fresh local_pv");
-        holdTrackingPosition(command_time_);
+        holdTrackingPosition(domain_now, command_time_);
         return;
     }
 
@@ -327,41 +384,61 @@ void Custom1State::onEnter() {
     controller_.logInfo(
         "[Custom1State] Custom1 latched (px4_local); holding hover until world PV/PVA");
     px4_local_raw_strategy_.configure(config);
-    px4_local_raw_strategy_.enter(controller_.getSensorData(), Time(command_time_));
+    px4_local_raw_strategy_.enter(controller_.getSensorData(), domain_now);
     return;
 }
 
 void Custom1State::onTick() {
+    const Time domain_now = controller_.getCurrentTimeExact();
     const double current_time = controller_.getCurrentTime();
+    const uint64_t schedule_now_ns = plannerNowTime(domain_now).toNSec();
+    if (has_published_ && schedule_now_ns < last_publish_ns_) {
+        // Simulation /clock rewind (or non-steady clock step backwards): clear the stale
+        // future publish deadline so the new epoch resumes output immediately.
+        resetPublishSchedule();
+        if (!use_steady_planner_clock_) {
+            dfbc_strategy_.resetState();
+            reference_dropout_since_ = -1.0;
+            last_valid_ref_expiry_s_ = -1.0;
+            last_request_time_ = 0.0;
+            last_success_time_ = 0.0;
+        }
+    }
     const auto backend = controller_.getConfig().tracking_backend;
     if (backend == TrackingBackend::NMPC) {
-        handleNmpcEventMode(current_time);
+        handleNmpcEventMode(domain_now, current_time);
         return;
     }
     if (backend == TrackingBackend::DFBC) {
-        handleSynchronousAttitudeRateMode(current_time);
+        handleSynchronousAttitudeRateMode(domain_now, current_time);
         return;
     }
     if (backend == TrackingBackend::SMC) {
-        handleSmcMode(current_time);
+        handleSmcMode(domain_now, current_time);
         return;
     }
     if (usesPairedPvaTracking(backend)) {
-        handlePairedPvaTracking(current_time);
+        handlePairedPvaTracking(domain_now, current_time);
         return;
     }
-    handlePx4LocalPassThrough(current_time);
+    handlePx4LocalPassThrough(domain_now, current_time);
     return;
 }
 
-void Custom1State::handlePairedPvaTracking(double current_time) {
+void Custom1State::handlePairedPvaTracking(const Time& domain_now, double current_time) {
     syncPlannerClockDomain(current_time);
     const auto config = controller_.getConfig();
     const double stage_now_s = plannerNow(current_time);
-    const Time now(stage_now_s);
+    const Time now = plannerStageTime(domain_now);
+    const std::optional<double> steady_now_opt =
+        use_steady_planner_clock_
+            ? std::optional<double>{stage_now_s}
+            : (controller_.getSensorData().current_monotonic_s > 0.0
+                   ? std::optional<double>{controller_.getSensorData().current_monotonic_s}
+                   : std::nullopt);
     auto& buffer = controller_.mpcTrajectoryBuffer();
-    promoteTrajectorySample(buffer, Time(current_time), config.tracking_backend,
-                            config.px4_local_lift, stage_now_s);
+    promoteTrajectorySample(buffer, domain_now, config.tracking_backend,
+                            config.px4_local_lift, steady_now_opt);
     // Ingress may have promoted the active stage before this turn.
     const bool frame_switched = emitted_stage_revision_ != buffer.activeRevision();
     const auto reference = activeStage();
@@ -385,7 +462,7 @@ void Custom1State::handlePairedPvaTracking(double current_time) {
     if (tracking_armed_) {
         if (reference_dropout_since_ >= 0.0 &&
             (stage_now_s - reference_dropout_since_) >= config.safety.max_paired_pva_dropout_s) {
-            postReferenceFinished(current_time,
+            postReferenceFinished(domain_now, current_time,
                                   "paired PVA dropout deadline elapsed before recovery");
             return;
         }
@@ -398,7 +475,7 @@ void Custom1State::handlePairedPvaTracking(double current_time) {
                         config.safety.max_paired_pva_dropout_s) {
                     reference_dropout_since_ = last_valid_ref_expiry_s_;
                     postReferenceFinished(
-                        current_time,
+                        domain_now, current_time,
                         "paired PVA reference gap exceeded dropout limit across delayed turn");
                     return;
                 }
@@ -413,20 +490,20 @@ void Custom1State::handlePairedPvaTracking(double current_time) {
                 last_valid_ref_expiry_s_ : stage_now_s;
             if ((stage_now_s - reference_dropout_since_) >=
                 config.safety.max_paired_pva_dropout_s) {
-                postReferenceFinished(current_time, finish_msg);
+                postReferenceFinished(domain_now, current_time, finish_msg);
                 return;
             }
             controller_.logWarn("%s", warn_msg);
-            holdTrackingPosition(current_time, expired);
+            holdTrackingPosition(domain_now, current_time, expired);
             return;
         }
         if ((stage_now_s - reference_dropout_since_) >=
             config.safety.max_paired_pva_dropout_s) {
-            postReferenceFinished(current_time, finish_msg);
+            postReferenceFinished(domain_now, current_time, finish_msg);
             return;
         }
-        if (!tracking_position_held_ || shouldPublish(current_time)) {
-            holdTrackingPosition(current_time, expired);
+        if (!tracking_position_held_ || shouldPublish(domain_now)) {
+            holdTrackingPosition(domain_now, current_time, expired);
         }
     };
 
@@ -440,7 +517,7 @@ void Custom1State::handlePairedPvaTracking(double current_time) {
             return;
         }
         if (stage_now_s >= acquisitionDeadline(config)) {
-            postReferenceFinished(current_time,
+            postReferenceFinished(domain_now, current_time,
                                   "paired PVA initial acquisition timed out before takeover");
             return;
         }
@@ -448,8 +525,8 @@ void Custom1State::handlePairedPvaTracking(double current_time) {
             controller_.logWarn(
                 "[Custom1State] Waiting for aligned effective PVA reference");
         }
-        if (shouldPublish(current_time)) {
-            holdTrackingPosition(current_time);
+        if (shouldPublish(domain_now)) {
+            holdTrackingPosition(domain_now, current_time);
         }
         return;
     }
@@ -457,7 +534,7 @@ void Custom1State::handlePairedPvaTracking(double current_time) {
     const bool just_armed_or_recovered =
         !tracking_armed_ || reference_dropout_since_ >= 0.0 || yaw_braking_for_dropout_;
     const bool feedback_changed = pair_fresh != paired_feedback_used_;
-    if (!feedback_changed && !frame_switched && !just_armed_or_recovered && !shouldPublish(current_time)) {
+    if (!feedback_changed && !frame_switched && !just_armed_or_recovered && !shouldPublish(domain_now)) {
         return;
     }
     const bool pd = config.tracking_backend == TrackingBackend::PVA_PD;
@@ -483,8 +560,8 @@ void Custom1State::handlePairedPvaTracking(double current_time) {
                 "[Custom1State] Paired PVA lifted command exceeded control bounds; "
                 "holding bounded zero-velocity hover",
                 "paired PVA lifted command remained outside control bounds");
-        } else if (!tracking_position_held_ || shouldPublish(current_time)) {
-            holdTrackingPosition(current_time);
+        } else if (!tracking_position_held_ || shouldPublish(domain_now)) {
+            holdTrackingPosition(domain_now, current_time);
         }
         return;
     }
@@ -519,8 +596,8 @@ void Custom1State::handlePairedPvaTracking(double current_time) {
             handle_armed_dropout(
                 "[Custom1State] Paired PVA output non-finite; holding zero-velocity hover",
                 "paired PVA output remained non-finite");
-        } else if (!tracking_position_held_ || shouldPublish(current_time)) {
-            holdTrackingPosition(current_time);
+        } else if (!tracking_position_held_ || shouldPublish(domain_now)) {
+            holdTrackingPosition(domain_now, current_time);
         }
         return;
     }
@@ -566,20 +643,26 @@ void Custom1State::handlePairedPvaTracking(double current_time) {
     tracking_position_held_ = false;
     controller_.getSetpoint() = out;
     controller_.emitFlightEffect(FlightSetpoint{current_time});
-    last_publish_time_ = stage_now_s;
+    advancePublishSchedule(plannerNowTime(domain_now).toNSec(), controller_.custom1PublishPeriod(),
+                           just_armed_or_recovered);
 }
 
-void Custom1State::handlePx4LocalPassThrough(
-                                             double current_time) {
+void Custom1State::handlePx4LocalPassThrough(const Time& domain_now, double current_time) {
     syncPlannerClockDomain(current_time);
     const auto& config = controller_.getConfig();
     auto& buffer = controller_.mpcTrajectoryBuffer();
     const double stage_now_s = plannerNow(current_time);
-    promoteTrajectorySample(buffer, Time(current_time), TrackingBackend::PX4_LOCAL,
-                            config.px4_local_lift, stage_now_s);
+    const std::optional<double> steady_now_opt =
+        use_steady_planner_clock_
+            ? std::optional<double>{stage_now_s}
+            : (controller_.getSensorData().current_monotonic_s > 0.0
+                   ? std::optional<double>{controller_.getSensorData().current_monotonic_s}
+                   : std::nullopt);
+    promoteTrajectorySample(buffer, domain_now, TrackingBackend::PX4_LOCAL,
+                            config.px4_local_lift, steady_now_opt);
     const auto sample = activeStage();
     const bool legacy = config.px4_local_lift == Px4LocalLiftMode::Legacy;
-    const Time now(stage_now_s);
+    const Time now = plannerStageTime(domain_now);
     const double grace_horizon = config.planning_period *
                                  std::max(1.0, config.safety.paired_pva_reference_grace_periods);
     auto lifted = liftForBackend(sample, now, config.planning_period, config.local_type_mask,
@@ -606,8 +689,8 @@ void Custom1State::handlePx4LocalPassThrough(
         if ((recovering && stage_now_s >= controllerDueAt(reference_dropout_since_, config.safety.max_paired_pva_dropout_s)) ||
             (last_valid_ref_expiry_s_ >= 0.0 &&
              resume_s >= controllerDueAt(last_valid_ref_expiry_s_, config.safety.max_paired_pva_dropout_s))) {
-            holdTrackingPosition(current_time, true);
-            postReferenceFinished(current_time, "PX4 local reference dropout exceeded limit");
+            holdTrackingPosition(domain_now, current_time, true);
+            postReferenceFinished(domain_now, current_time, "PX4 local reference dropout exceeded limit");
             return;
         }
     }
@@ -620,14 +703,14 @@ void Custom1State::handlePx4LocalPassThrough(
             if (!recovering)
                 reference_dropout_since_ = last_valid_ref_expiry_s_ >= 0.0 ?
                     last_valid_ref_expiry_s_ : stage_now_s;
-            if (!tracking_position_held_ || shouldPublish(current_time))
-                holdTrackingPosition(current_time, !stageWindowOpen(sample, now, grace_horizon));
+            if (!tracking_position_held_ || shouldPublish(domain_now))
+                holdTrackingPosition(domain_now, current_time, !stageWindowOpen(sample, now, grace_horizon));
         } else if (legacy && stage_now_s >= acquisitionDeadline(config)) {
-            holdTrackingPosition(current_time);
-            postReferenceFinished(current_time, "PX4 local initial reference acquisition timed out");
-        } else if (shouldPublish(current_time)) {
-            if (legacy) holdTrackingPosition(current_time);
-            else publishCurrentHoverSetpoint(current_time);
+            holdTrackingPosition(domain_now, current_time);
+            postReferenceFinished(domain_now, current_time, "PX4 local initial reference acquisition timed out");
+        } else if (shouldPublish(domain_now)) {
+            if (legacy) holdTrackingPosition(domain_now, current_time);
+            else publishCurrentHoverSetpoint(domain_now, current_time);
         }
         return;
     }
@@ -644,7 +727,7 @@ void Custom1State::handlePx4LocalPassThrough(
             Duration().fromNSec(segmentPeriodNs(grace_horizon))).toSec();
         reference_dropout_since_ = -1.0;
     }
-    if (!shouldPublish(current_time)) return;
+    if (!shouldPublish(domain_now)) return;
     if (legacy && emitted_stage_revision_ != buffer.activeRevision()) {
         rememberBrakingEndpoint(sample, config, grace_horizon);
         emitted_stage_revision_ = buffer.activeRevision();
@@ -674,20 +757,30 @@ void Custom1State::handlePx4LocalPassThrough(
     }
     controller_.getSetpoint() = out;
     controller_.emitFlightEffect(FlightSetpoint{current_time});
-    last_publish_time_ = stage_now_s;
+    advancePublishSchedule(plannerNowTime(domain_now).toNSec(), controller_.custom1PublishPeriod(),
+                           just_armed_or_recovered);
 }
 
-void Custom1State::handleSmcMode(double current_time) {
+void Custom1State::handleSmcMode(const Time& domain_now, double current_time) {
+    syncPlannerClockDomain(current_time);
     const ControllerConfig config = controller_.getConfig();
-    const Time now(current_time);
+    const Time& now = domain_now;
+    const Time stage_now = plannerStageTime(domain_now);
+    const std::optional<double> steady_now_opt =
+        use_steady_planner_clock_
+            ? std::optional<double>{plannerNow(current_time)}
+            : (controller_.getSensorData().current_monotonic_s > 0.0
+                   ? std::optional<double>{controller_.getSensorData().current_monotonic_s}
+                   : std::nullopt);
     if (!sync_strategy_entered_) {
         sync_strategy_entered_ = smc_strategy_.enter(controller_.getSensorData(), now);
     }
 
     auto& buffer = controller_.mpcTrajectoryBuffer();
-    promoteTrajectorySample(buffer, now, TrackingBackend::SMC, config.px4_local_lift);
-    const MpcTrajectoryState& sample = buffer.active();
-    const auto lifted = liftForBackend(sample, now, config.planning_period, config.local_type_mask,
+    promoteTrajectorySample(buffer, domain_now, TrackingBackend::SMC, config.px4_local_lift,
+                            steady_now_opt);
+    const MpcTrajectoryState sample = activeStage();
+    const auto lifted = liftForBackend(sample, stage_now, config.planning_period, config.local_type_mask,
                                        false, TrackingBackend::SMC, config.px4_local_lift);
     if (!lifted.success || !passThroughMayTakeSetpoint(
                                sample, hover_x_, hover_y_, hover_z_, config.nmpc.plan_hover_xy_tol,
@@ -698,14 +791,15 @@ void Custom1State::handleSmcMode(double current_time) {
                     "[Custom1State] SMC reference is outside its effective window; holding "
                     "position");
             }
-            holdTrackingPosition(current_time);
+            holdTrackingPosition(domain_now, current_time);
             return;
         }
         if (tracking_position_held_) {
-            if (shouldPublish(current_time)) {
+            if (shouldPublish(domain_now)) {
                 controller_.getSetpoint() = tracking_frozen_hover_;
                 controller_.emitFlightEffect(FlightSetpoint{current_time});
-                last_publish_time_ = current_time;
+                advancePublishSchedule(plannerNowTime(domain_now).toNSec(),
+                                       controller_.custom1PublishPeriod());
             }
             return;
         }
@@ -713,8 +807,8 @@ void Custom1State::handleSmcMode(double current_time) {
             controller_.logWarn(
                 "[Custom1State] Waiting for an effective world-frame PVA before SMC tracking");
         }
-        if (shouldPublish(current_time)) {
-            publishCurrentHoverSetpoint(current_time);
+        if (shouldPublish(domain_now)) {
+            publishCurrentHoverSetpoint(domain_now, current_time);
         }
         return;
     }
@@ -724,9 +818,9 @@ void Custom1State::handleSmcMode(double current_time) {
         controller_.logInfo("[Custom1State] smc takeover after aligned reference");
     }
     if (!sync_strategy_entered_ ||
-        !shouldRunSynchronousStrategy(current_time, config.nmpc.control_period)) {
-        if (!sync_strategy_entered_ && shouldPublish(current_time)) {
-            publishCurrentHoverSetpoint(current_time);
+        !shouldRunSynchronousStrategy(domain_now, config.nmpc.control_period)) {
+        if (!sync_strategy_entered_ && shouldPublish(domain_now)) {
+            publishCurrentHoverSetpoint(domain_now, current_time);
         }
         return;
     }
@@ -740,7 +834,7 @@ void Custom1State::handleSmcMode(double current_time) {
     input.sensor = controller_.getSensorData();
     input.reference = reference;
     input.now = now;
-    input.stamp = sample.planning_time;
+    input.stamp = buffer.active().planning_time;
     input.type_mask = lifted.setpoint.type_mask;
     TrackingStrategyResult result;
     smc_strategy_.configure(config);
@@ -751,7 +845,7 @@ void Custom1State::handleSmcMode(double current_time) {
             controller_.logWarn("[Custom1State] SMC tracking update failed: %s",
                                 result.message.c_str());
         }
-        holdTrackingPosition(current_time);
+        holdTrackingPosition(domain_now, current_time);
         return;
     }
 
@@ -760,10 +854,10 @@ void Custom1State::handleSmcMode(double current_time) {
     tracking_position_held_ = false;
     controller_.getSetpoint() = result.local_setpoint;
     controller_.emitFlightEffect(FlightSetpoint{current_time});
-    last_publish_time_ = current_time;
+    advancePublishSchedule(plannerNowTime(domain_now).toNSec(), config.nmpc.control_period);
 }
 
-void Custom1State::handleNmpcEventMode(double current_time) {
+void Custom1State::handleNmpcEventMode(const Time& domain_now, double current_time) {
     if (!controller_.nmpcResultBuffer().isGenerationActive(control_generation_)) {
         control_generation_ = controller_.nmpcResultBuffer().beginGeneration();
         request_sequence_ = controller_.nmpcResultBuffer().lastRequestSequence();
@@ -773,12 +867,12 @@ void Custom1State::handleNmpcEventMode(double current_time) {
         last_request_time_ = 0.0;
     }
 
-    consumeNmpcResult(current_time);
+    consumeNmpcResult(domain_now, current_time);
 
     if (request_in_flight_ && current_time > request_deadline_) {
         ++consecutive_failures_;
         request_in_flight_ = false;
-        publishBackupSetpoint(current_time);
+        publishBackupSetpoint(domain_now, current_time);
     }
 
     if (!controller_.activeTrajectoryCache().valid()) {
@@ -787,15 +881,15 @@ void Custom1State::handleNmpcEventMode(double current_time) {
             controller_.logWarn(
                 "[Custom1State] Waiting for finite UAV reference trajectory before NMPC solve");
         }
-        if (shouldPublish(current_time)) {
-            publishCurrentHoverSetpoint(current_time);
+        if (shouldPublish(domain_now)) {
+            publishCurrentHoverSetpoint(domain_now, current_time);
         }
         return;
     }
     tracking_armed_ = true;
 
-    if (referenceWillFinishBeforeNextHorizon(current_time)) {
-        postReferenceFinished(current_time,
+    if (referenceWillFinishBeforeNextHorizon(domain_now)) {
+        postReferenceFinished(domain_now, current_time,
                               "reference horizon reached planned trajectory end");
         return;
     }
@@ -809,8 +903,8 @@ void Custom1State::handleNmpcEventMode(double current_time) {
                 "publishing backup local setpoint",
                 current_time - last_success_time_);
         }
-        if (shouldPublish(current_time)) {
-            publishBackupSetpoint(current_time);
+        if (shouldPublish(domain_now)) {
+            publishBackupSetpoint(domain_now, current_time);
         }
     }
 
@@ -819,10 +913,13 @@ void Custom1State::handleNmpcEventMode(double current_time) {
     }
 }
 
-void Custom1State::handleSynchronousAttitudeRateMode(
-                                                     double current_time) {
+void Custom1State::handleSynchronousAttitudeRateMode(const Time& domain_now, double current_time) {
     const ControllerConfig config = controller_.getConfig();
-    const Time now(current_time);
+    const Time& now = domain_now;
+    const bool streaming = config.dfbc.reference_source == DfbcReferenceSource::PLANNER_SETPOINT;
+    if (streaming) {
+        syncPlannerClockDomain(current_time);
+    }
 
     dfbc_strategy_.configure(config);
     if (!sync_strategy_entered_) {
@@ -830,23 +927,31 @@ void Custom1State::handleSynchronousAttitudeRateMode(
     }
 
     UavReferencePoint reference;
-    const bool streaming = config.dfbc.reference_source == DfbcReferenceSource::PLANNER_SETPOINT;
     if (streaming) {
+        const Time stage_now = plannerStageTime(domain_now);
+        const std::optional<double> steady_now_opt =
+            use_steady_planner_clock_
+                ? std::optional<double>{plannerNow(current_time)}
+                : (controller_.getSensorData().current_monotonic_s > 0.0
+                       ? std::optional<double>{controller_.getSensorData().current_monotonic_s}
+                       : std::nullopt);
         auto& buffer = controller_.mpcTrajectoryBuffer();
-        promoteTrajectorySample(buffer, now, TrackingBackend::DFBC, config.px4_local_lift);
-        const auto& sample = buffer.active();
+        promoteTrajectorySample(buffer, domain_now, TrackingBackend::DFBC, config.px4_local_lift,
+                                steady_now_opt);
+        const auto sample = activeStage();
         const auto lifted =
-            liftForBackend(sample, now, config.planning_period, config.local_type_mask,
+            liftForBackend(sample, stage_now, config.planning_period, config.local_type_mask,
                            config.enable_yaw_control, TrackingBackend::DFBC, config.px4_local_lift);
         if (!lifted.success ||
             !passThroughMayTakeSetpoint(sample, hover_x_, hover_y_, hover_z_,
                                         config.nmpc.plan_hover_xy_tol, config.nmpc.plan_hover_z_tol,
                                         tracking_armed_)) {
+            dfbc_strategy_.resetState();
             if (tracking_armed_ || tracking_position_held_) {
-                if (shouldPublish(current_time))
-                    holdTrackingPosition(current_time);
-            } else if (shouldPublish(current_time)) {
-                publishCurrentHoverSetpoint(current_time);
+                if (shouldPublish(domain_now))
+                    holdTrackingPosition(domain_now, current_time);
+            } else if (shouldPublish(domain_now)) {
+                publishCurrentHoverSetpoint(domain_now, current_time);
             }
             return;
         }
@@ -860,35 +965,37 @@ void Custom1State::handleSynchronousAttitudeRateMode(
             positionTargetIgnored(point.type_mask, kIgnoreYawRateBit) ? 0.0 : point.yaw_rate;
     } else {
         if (!controller_.activeTrajectoryCache().valid()) {
+            dfbc_strategy_.resetState();
             tracking_armed_ = false;
             if (shouldRunEvery(nmpc_wait_log_timer_, 1.0, true)) {
                 controller_.logWarn(
                     "[Custom1State] Waiting for finite UAV reference trajectory before synchronous "
                     "tracking");
             }
-            if (shouldPublish(current_time))
-                publishCurrentHoverSetpoint(current_time);
+            if (shouldPublish(domain_now))
+                publishCurrentHoverSetpoint(domain_now, current_time);
             return;
         }
         tracking_armed_ = true;
-        if (referenceWillFinishBeforeNextSynchronousUpdate(current_time)) {
-            postReferenceFinished(current_time,
+        if (referenceWillFinishBeforeNextSynchronousUpdate(domain_now)) {
+            postReferenceFinished(domain_now, current_time,
                                   "reference horizon reached planned trajectory end");
             return;
         }
     }
 
-    if (!shouldRunSynchronousStrategy(current_time, dfbc_strategy_.period())) {
+    if (!shouldRunSynchronousStrategy(domain_now, dfbc_strategy_.period())) {
         return;
     }
 
     if (!streaming && !controller_.activeTrajectoryCache().sample(now, reference)) {
-        publishCurrentHoverSetpoint(current_time);
+        dfbc_strategy_.resetState();
+        publishCurrentHoverSetpoint(domain_now, current_time);
         return;
     }
 
     if (!sync_strategy_entered_) {
-        publishCurrentHoverSetpoint(current_time);
+        publishCurrentHoverSetpoint(domain_now, current_time);
         return;
     }
 
@@ -898,15 +1005,16 @@ void Custom1State::handleSynchronousAttitudeRateMode(
     input.now = now;
     TrackingStrategyResult result;
     if (!dfbc_strategy_.update(input, result)) {
+        dfbc_strategy_.resetState();
         ++consecutive_failures_;
         if (shouldRunEvery(trajectory_wait_log_timer_, 1.0, true)) {
             controller_.logWarn("[Custom1State] synchronous tracking update failed: %s",
                                 result.message.c_str());
         }
         if (streaming)
-            holdTrackingPosition(current_time);
+            holdTrackingPosition(domain_now, current_time);
         else
-            publishBackupSetpoint(current_time);
+            publishBackupSetpoint(domain_now, current_time);
         return;
     }
 
@@ -916,10 +1024,10 @@ void Custom1State::handleSynchronousAttitudeRateMode(
         tracking_position_held_ = false;
     controller_.getAttitudeRateTarget() = result.attitude_rate_target;
     controller_.emitFlightEffect(FlightAttitude{current_time});
-    last_publish_time_ = current_time;
+    advancePublishSchedule(plannerNowTime(domain_now).toNSec(), dfbc_strategy_.period());
 }
 
-void Custom1State::consumeNmpcResult(double current_time) {
+void Custom1State::consumeNmpcResult(const Time& domain_now, double current_time) {
     NmpcSolveResult result;
     if (!controller_.nmpcResultBuffer().consumeNewerThan(consumed_result_sequence_, result)) {
         return;
@@ -935,7 +1043,7 @@ void Custom1State::consumeNmpcResult(double current_time) {
     // The buffer and actual output consumer use the same timestamp policy,
     // regardless of whether the solver deadline has elapsed.
     if (!std::isfinite(current_time) || current_time < 0.0 ||
-        !NmpcResultBuffer::isResultTimestampFresh(result.stamp, Time(current_time),
+        !NmpcResultBuffer::isResultTimestampFresh(result.stamp, domain_now,
                                                   controller_.getConfig().nmpc.result_timeout)) {
         return;
     }
@@ -946,12 +1054,12 @@ void Custom1State::consumeNmpcResult(double current_time) {
 
     if (!result.success) {
         if (result.solver_status == nmpc_solver_status::kReferenceSamplingFailed) {
-            if (referenceWillFinishBeforeNextHorizon(current_time)) {
-                postReferenceFinished(current_time,
+            if (referenceWillFinishBeforeNextHorizon(domain_now)) {
+                postReferenceFinished(domain_now, current_time,
                                       "reference horizon reached planned trajectory end");
             } else {
                 ++consecutive_failures_;
-                publishBackupSetpoint(current_time);
+                publishBackupSetpoint(domain_now, current_time);
             }
             return;
         }
@@ -959,10 +1067,10 @@ void Custom1State::consumeNmpcResult(double current_time) {
         if (last_success_time_ > 0.0 &&
             current_time - last_success_time_ <= controller_.getConfig().nmpc.result_timeout) {
             controller_.emitFlightEffect(FlightAttitude{current_time});
-            last_publish_time_ = current_time;
+            advancePublishSchedule(domain_now.toNSec(), controller_.custom1PublishPeriod());
             return;
         }
-        publishBackupSetpoint(current_time);
+        publishBackupSetpoint(domain_now, current_time);
         return;
     }
 
@@ -970,7 +1078,7 @@ void Custom1State::consumeNmpcResult(double current_time) {
     last_success_time_ = current_time;
     controller_.getAttitudeRateTarget() = result.target;
     controller_.emitFlightEffect(FlightAttitude{current_time});
-    last_publish_time_ = current_time;
+    advancePublishSchedule(domain_now.toNSec(), controller_.custom1PublishPeriod());
 }
 
 void Custom1State::dispatchNmpcRequest(double current_time) {
@@ -992,10 +1100,10 @@ void Custom1State::dispatchNmpcRequest(double current_time) {
         FlightNmpcRequest{current_time, request_sequence_, control_generation_});
 }
 
-void Custom1State::publishBackupSetpoint(double current_time) {
+void Custom1State::publishBackupSetpoint(const Time& domain_now, double current_time) {
     UavReferencePoint reference;
     Setpoint backup;
-    if (controller_.activeTrajectoryCache().sample(Time(current_time), reference)) {
+    if (controller_.activeTrajectoryCache().sample(domain_now, reference)) {
         backup.x = reference.position.x();
         backup.y = reference.position.y();
         backup.z = reference.position.z();
@@ -1004,13 +1112,13 @@ void Custom1State::publishBackupSetpoint(double current_time) {
         backup.vz = reference.velocity.z();
         backup.type_mask = kHoverPositionVelocityTypeMask;
     } else {
-        publishCurrentHoverSetpoint(current_time);
+        publishCurrentHoverSetpoint(domain_now, current_time);
         return;
     }
     backup.coordinate_frame = 1;
     controller_.getSetpoint() = backup;
     controller_.emitFlightEffect(FlightSetpoint{current_time});
-    last_publish_time_ = current_time;
+    advancePublishSchedule(domain_now.toNSec(), controller_.custom1PublishPeriod());
 }
 
 Setpoint Custom1State::measurementHoverSetpoint() const {
@@ -1049,7 +1157,8 @@ void Custom1State::rememberBrakingEndpoint(const MpcTrajectoryState& stage,
         braking_endpoint_ = end;
 }
 
-void Custom1State::holdTrackingPosition(double current_time, bool at_braking_endpoint) {
+void Custom1State::holdTrackingPosition(const Time& domain_now, double current_time,
+                                        bool at_braking_endpoint) {
     if (!tracking_position_held_) {
         tracking_frozen_hover_ = measurementHoverSetpoint();
         if (at_braking_endpoint && braking_endpoint_) {
@@ -1082,11 +1191,10 @@ void Custom1State::holdTrackingPosition(double current_time, bool at_braking_end
     }
     controller_.getSetpoint() = out;
     controller_.emitFlightEffect(FlightSetpoint{current_time});
-    last_publish_time_ = plannerNow(current_time);
+    advancePublishSchedule(plannerNowTime(domain_now).toNSec(), controller_.custom1PublishPeriod());
 }
 
-void Custom1State::publishCurrentHoverSetpoint(
-                                               double current_time) {
+void Custom1State::publishCurrentHoverSetpoint(const Time& domain_now, double current_time) {
     Setpoint out = measurementHoverSetpoint();
     const auto backend = controller_.getConfig().tracking_backend;
     if (usesPairedPvaTracking(backend) || backend == TrackingBackend::PX4_LOCAL) {
@@ -1102,17 +1210,17 @@ void Custom1State::publishCurrentHoverSetpoint(
     }
     controller_.getSetpoint() = out;
     controller_.emitFlightEffect(FlightSetpoint{current_time});
-    last_publish_time_ = plannerNow(current_time);
+    advancePublishSchedule(plannerNowTime(domain_now).toNSec(), controller_.custom1PublishPeriod());
 }
 
-void Custom1State::postReferenceFinished(double current_time,
+void Custom1State::postReferenceFinished(const Time& domain_now, double current_time,
                                          const char* reason) {
     if (reference_finish_event_posted_) {
-        if (shouldPublish(current_time)) {
+        if (shouldPublish(domain_now)) {
             if (tracking_position_held_) {
-                holdTrackingPosition(current_time);
+                holdTrackingPosition(domain_now, current_time);
             } else {
-                publishCurrentHoverSetpoint(current_time);
+                publishCurrentHoverSetpoint(domain_now, current_time);
             }
         }
         return;
@@ -1121,12 +1229,12 @@ void Custom1State::postReferenceFinished(double current_time,
     reference_finish_event_posted_ = true;
     request_in_flight_ = false;
     if (tracking_position_held_ || (tracking_armed_ && braking_endpoint_)) {
-        holdTrackingPosition(current_time, true);
+        holdTrackingPosition(domain_now, current_time, true);
         // Carry the exact frozen hold anchor into HoverState on escalation (W1-5).
         controller_.setHandoffHoverPosition(Eigen::Vector3d(
             tracking_frozen_hover_.x, tracking_frozen_hover_.y, tracking_frozen_hover_.z));
     } else {
-        publishCurrentHoverSetpoint(current_time);
+        publishCurrentHoverSetpoint(domain_now, current_time);
     }
     tracking_armed_ = false;
 
@@ -1134,9 +1242,9 @@ void Custom1State::postReferenceFinished(double current_time,
     controller_.logInfo("[Custom1State] %s; switching to Hover", reason);
 }
 
-bool Custom1State::referenceWillFinishBeforeNextHorizon(double current_time) const {
+bool Custom1State::referenceWillFinishBeforeNextHorizon(const Time& domain_now) const {
     double remaining = 0.0;
-    if (!controller_.activeTrajectoryCache().finiteTimeRemaining(Time(current_time), remaining)) {
+    if (!controller_.activeTrajectoryCache().finiteTimeRemaining(domain_now, remaining)) {
         return false;
     }
 
@@ -1147,9 +1255,9 @@ bool Custom1State::referenceWillFinishBeforeNextHorizon(double current_time) con
     return remaining <= horizon_sample_span + 1.0e-6;
 }
 
-bool Custom1State::referenceWillFinishBeforeNextSynchronousUpdate(double current_time) const {
+bool Custom1State::referenceWillFinishBeforeNextSynchronousUpdate(const Time& domain_now) const {
     double remaining = 0.0;
-    if (!controller_.activeTrajectoryCache().finiteTimeRemaining(Time(current_time), remaining)) {
+    if (!controller_.activeTrajectoryCache().finiteTimeRemaining(domain_now, remaining)) {
         return false;
     }
 
@@ -1165,17 +1273,63 @@ bool Custom1State::shouldDispatchNmpc(double current_time) const {
     return last_request_time_ <= 0.0 || current_time - last_request_time_ >= period;
 }
 
-bool Custom1State::shouldRunSynchronousStrategy(double current_time, double configured_period) const {
-    const double period = std::max(1.0e-3, configured_period);
-    return last_publish_time_ <= 0.0 || current_time - last_publish_time_ >= period;
+bool Custom1State::shouldRunSynchronousStrategy(const Time& domain_now,
+                                                double configured_period) const {
+    const uint64_t now_ns = plannerNowTime(domain_now).toNSec();
+    const uint64_t period_ns = periodToNs(configured_period);
+    if (!has_published_ || now_ns < last_publish_ns_) {
+        return true;
+    }
+    return (now_ns - last_publish_ns_) >= period_ns;
 }
 
-bool Custom1State::shouldPublish(double current_time) const {
-    return plannerNow(current_time) - last_publish_time_ >= controller_.custom1PublishPeriod();
+bool Custom1State::shouldPublish(const Time& domain_now) const {
+    const uint64_t now_ns = plannerNowTime(domain_now).toNSec();
+    const uint64_t period_ns = periodToNs(controller_.custom1PublishPeriod());
+    if (!has_published_ || now_ns < last_publish_ns_) {
+        return now_ns >= period_ns;
+    }
+    return (now_ns - last_publish_ns_) >= period_ns;
+}
+
+void Custom1State::resetPublishSchedule() {
+    has_published_ = false;
+    last_publish_ns_ = 0;
+    publish_anchor_ns_ = 0;
+    publish_tick_count_ = 0;
+    publish_period_ns_ = 0;
+}
+
+void Custom1State::advancePublishSchedule(uint64_t now_ns, double period, bool reanchor) {
+    const uint64_t period_ns = periodToNs(period);
+    if (!reanchor && has_published_ && period_ns == publish_period_ns_ &&
+        now_ns >= last_publish_ns_) {
+        const uint64_t elapsed_ns = now_ns - last_publish_ns_;
+        if (elapsed_ns >= period_ns && elapsed_ns < 2ULL * period_ns) {
+            const uint64_t next_tick = publish_tick_count_ + 1ULL;
+            const uint64_t next_grid_ns = publish_anchor_ns_ + next_tick * period_ns;
+            if (next_grid_ns <= now_ns && next_grid_ns + period_ns > now_ns) {
+                publish_tick_count_ = next_tick;
+                last_publish_ns_ = next_grid_ns;
+                return;
+            }
+        }
+    }
+    has_published_ = true;
+    publish_anchor_ns_ = now_ns;
+    publish_tick_count_ = 0;
+    publish_period_ns_ = period_ns;
+    last_publish_ns_ = now_ns;
 }
 
 void Custom1State::onExit() {
     controller_.nmpcResultBuffer().invalidateGeneration(control_generation_);
+    const Time exit_domain = controller_.getCurrentTimeExact();
+    const double mono_s = controller_.getSensorData().current_monotonic_s;
+    const std::optional<double> exit_steady =
+        mono_s > 0.0 ? std::optional<double>{mono_s} : std::nullopt;
+    controller_.recordCustom1Exit(exit_domain, exit_steady);
+    controller_.mpcTrajectoryBuffer().clear();
     nmpc_wait_log_timer_.stop();
     trajectory_wait_log_timer_.stop();
     tracking_armed_ = false;

@@ -71,6 +71,7 @@ class FlightRuntime {
     void onFreshImu();
     bool update();
     std::optional<double> nextWake() const;
+    std::optional<uint64_t> nextWakeNs() const;
     void emitSignal(FlightSignal signal);
     FlightState flightState() const;
     std::chrono::steady_clock::duration elapsed() const;

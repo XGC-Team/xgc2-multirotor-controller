@@ -23,11 +23,16 @@ class Custom1State {
     void onTick();
     void onExit();
     std::optional<double> nextWake() const;
+    std::optional<uint64_t> nextWakeNs() const;
 
    private:
     DroneController& controller_;
 
-    double last_publish_time_{0.0};
+    bool has_published_{false};
+    uint64_t last_publish_ns_{0};
+    uint64_t publish_anchor_ns_{0};
+    uint64_t publish_tick_count_{0};
+    uint64_t publish_period_ns_{0};
     // W12 px4_local Custom1: 30 Hz PositionTarget so T27 lift is not 1:1 with
     // the planner. Hover / takeoff / land share kLocalSetpointPublishInterval.
     // Not Adapter remote 10 Hz. Not nmpc/dfbc AttitudeTarget 100 Hz.
@@ -37,7 +42,12 @@ class Custom1State {
     double acquisition_start_s_{0.0};
     bool use_steady_planner_clock_{false};
     double plannerNow(double domain_now_s) const;
+    Time plannerNowTime(const Time& domain_now) const;
+    Time plannerStageTime(const Time& domain_now) const;
     double plannerWake(double planner_due_s, double domain_now_s) const;
+    uint64_t plannerWakeNs(uint64_t planner_due_ns, const Time& domain_now) const;
+    uint64_t publishDueNs(const Time& domain_now) const;
+    uint64_t synchronousDueNs(const Time& domain_now, double period) const;
     void syncPlannerClockDomain(double current_time);
     MpcTrajectoryState activeStage() const;
     double hover_x_{0.0};
@@ -74,26 +84,29 @@ class Custom1State {
     bool yaw_braking_for_dropout_{false};
 
     double acquisitionDeadline(const ControllerConfig& config) const;
-    void handleNmpcEventMode(double current_time);
-    void handleSynchronousAttitudeRateMode(double current_time);
-    void handleSmcMode(double current_time);
-    void handlePairedPvaTracking(double current_time);
-    void handlePx4LocalPassThrough(double current_time);
-    void consumeNmpcResult(double current_time);
+    void handleNmpcEventMode(const Time& domain_now, double current_time);
+    void handleSynchronousAttitudeRateMode(const Time& domain_now, double current_time);
+    void handleSmcMode(const Time& domain_now, double current_time);
+    void handlePairedPvaTracking(const Time& domain_now, double current_time);
+    void handlePx4LocalPassThrough(const Time& domain_now, double current_time);
+    void consumeNmpcResult(const Time& domain_now, double current_time);
     void dispatchNmpcRequest(double current_time);
-    void publishBackupSetpoint(double current_time);
+    void publishBackupSetpoint(const Time& domain_now, double current_time);
     Setpoint measurementHoverSetpoint() const;
-    void publishCurrentHoverSetpoint(double current_time);
-    void holdTrackingPosition(double current_time, bool at_braking_endpoint = false);
+    void publishCurrentHoverSetpoint(const Time& domain_now, double current_time);
+    void holdTrackingPosition(const Time& domain_now, double current_time,
+                              bool at_braking_endpoint = false);
     void rememberBrakingEndpoint(const MpcTrajectoryState& stage, const ControllerConfig& config,
                                  double grace_horizon);
-    void postReferenceFinished(double current_time,
+    void postReferenceFinished(const Time& domain_now, double current_time,
                                const char* reason);
-    bool referenceWillFinishBeforeNextHorizon(double current_time) const;
-    bool referenceWillFinishBeforeNextSynchronousUpdate(double current_time) const;
+    bool referenceWillFinishBeforeNextHorizon(const Time& domain_now) const;
+    bool referenceWillFinishBeforeNextSynchronousUpdate(const Time& domain_now) const;
     bool shouldDispatchNmpc(double current_time) const;
-    bool shouldRunSynchronousStrategy(double current_time, double period) const;
-    bool shouldPublish(double current_time) const;
+    bool shouldRunSynchronousStrategy(const Time& domain_now, double period) const;
+    bool shouldPublish(const Time& domain_now) const;
+    void resetPublishSchedule();
+    void advancePublishSchedule(uint64_t now_ns, double period, bool reanchor = false);
 };
 
 }  // namespace px4_multirotor_controller

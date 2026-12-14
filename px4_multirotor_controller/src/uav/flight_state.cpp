@@ -286,6 +286,35 @@ std::optional<double> FlightRuntime::nextWake() const {
     return due;
 }
 
+std::optional<uint64_t> FlightRuntime::nextWakeNs() const {
+    std::optional<uint64_t> due;
+    const auto include_ns = [&](std::optional<uint64_t> candidate) {
+        if (candidate && (!due || *candidate < *due)) due = candidate;
+    };
+    const auto include_sec = [&](std::optional<double> candidate) {
+        if (candidate) include_ns(controllerClockWakeNs(*candidate));
+    };
+    include_sec(health_.nextWake());
+    include_sec(debug_.nextWake());
+    std::visit([&](const auto& state) {
+        using S = std::decay_t<decltype(state)>;
+        if constexpr (std::is_same_v<S, Custom1State>) {
+            include_ns(state.nextWakeNs());
+        } else if constexpr (!std::is_same_v<S, ReadyState>) {
+            include_sec(state.nextWake());
+        }
+        if constexpr (std::is_same_v<S, TakeoffInitState> ||
+                      std::is_same_v<S, TakeoffOffboardRequestState> ||
+                      std::is_same_v<S, TakeoffArmRequestState>) {
+            include_sec(entryDeadline(10.0, true));
+        } else if constexpr (std::is_same_v<S, TakeoffAscendingState>) {
+            if (const auto timeout = state.timeoutAfterEntry())
+                include_sec(entryDeadline(*timeout, true));
+        }
+    }, state_.state());
+    return due;
+}
+
 std::chrono::steady_clock::duration FlightRuntime::elapsed() const {
     if (entered_with_monotonic_clock_) {
         if (controller_.getSensorData().current_monotonic_s > 0.0) {

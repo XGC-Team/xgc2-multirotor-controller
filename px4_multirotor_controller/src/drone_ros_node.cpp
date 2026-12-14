@@ -164,7 +164,7 @@ void DroneRosNode::runTurn() {
         std::lock_guard<std::mutex> lock(turn_mutex_);
         turn_->beginTurn();
     }
-    const Time current_time(ros::Time::now().toSec());
+    const Time current_time = toCoreTime(ros::Time::now());
     const Time liveness_time = rosLivenessTime(current_time);
     sensor_input_producer_->syncStats();
     const bool continuation = driver_.update(current_time, liveness_time);
@@ -175,7 +175,7 @@ void DroneRosNode::runTurn() {
 }
 
 void DroneRosNode::armDeadline(const Time& domain_turn, const Time& liveness_turn) {
-    const auto next = driver_.nextWake(true);
+    const auto next = driver_.nextWake(false);
     if (ros::Time::isSystemTime()) {
         const uint64_t steady_now = rosLivenessTime(domain_turn).toNSec();
         const uint64_t turn_ns = domain_turn.toNSec();

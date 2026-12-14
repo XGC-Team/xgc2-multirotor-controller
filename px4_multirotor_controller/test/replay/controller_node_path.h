@@ -400,9 +400,10 @@ class NodePath {
 
     // One iteration of the control loop at time t, after ros::spinOnce(): the statistics timer, the
     // controller update, the output events as the node's consumers handle them.
-    std::vector<OutputEvent> update(double t) {
+    std::vector<OutputEvent> update(const pmc::Time& now) {
+        const double t = now.toSec();
         runStatsTimer(t);
-        controller_.update(t);
+        controller_.update(now);
         std::vector<OutputEvent> handled;
         for (const auto& effect : controller_.flightEffects()) {
             OutputEvent out;
@@ -436,6 +437,10 @@ class NodePath {
         for (auto& [kind, track] : tracks_)
             track.stats->is_new = false;
         return handled;
+    }
+
+    std::vector<OutputEvent> update(double t) {
+        return update(pmc::Time(t));
     }
 
     std::string state() {

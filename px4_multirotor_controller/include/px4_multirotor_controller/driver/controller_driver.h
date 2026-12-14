@@ -256,6 +256,7 @@ class ControllerDriver {
         if (!active_)
             return false;
         clock_ns_.store(now.toNSec());
+        sensor_.current_monotonic_time = liveness_time;
         sensor_.current_monotonic_s = liveness_time ? liveness_time->toSec() : 0.0;
         const auto config = controller_.getConfig();
         statistics_.setPoseStaleTimeout(config.safety.pose_stale_timeout_s);
@@ -285,7 +286,7 @@ class ControllerDriver {
                                   estimate.stamp_sec, now_sec);
             }
         }
-        return controller_.update(now.toSec());
+        return controller_.update(now);
     }
     // ROS advances statistics after a double round trip; the native host
     // supplies the original integer Time. Both use the same flight owner.
@@ -296,7 +297,7 @@ class ControllerDriver {
         const auto include = [&](uint64_t candidate) {
             if (!due || candidate < *due) due = candidate;
         };
-        if (const auto flight = controller_.nextWake()) include(controllerClockWakeNs(*flight));
+        if (const auto flight = controller_.nextWakeNs()) include(*flight);
         if (const auto deadline = statistics_.nextWake()) {
             const auto domain_now = Time().fromNSec(clock_ns_.load());
             const auto domain_due = domain_now + (*deadline - statistics_now_);

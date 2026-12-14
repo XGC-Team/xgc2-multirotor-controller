@@ -14,6 +14,7 @@ class DfbcAttitudeRateStrategy final : public TrackingStrategy {
     void configure(const ControllerConfig& config) override;
     bool enter(const SensorData& sensor, const Time& now) override;
     void exit() override;
+    void resetState();
     bool update(const TrackingStrategyInput& input, TrackingStrategyResult& result) override;
     double period() const override;
     bool isAsync() const override {
@@ -31,7 +32,11 @@ class DfbcAttitudeRateStrategy final : public TrackingStrategy {
 
     ControllerConfig config_{};
     xgc2_math::control::DfbcGeometricController controller_;
+    bool configured_{false};
     bool entered_{false};
+    bool has_last_update_time_{false};
+    bool last_update_used_steady_{false};
+    Time last_update_time_;
     Time last_log_time_;
 };
 

@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
         // ros::spinOnce(): the callbacks for everything received so far.
         while (next < records.size() && records[next].t_ns <= tick_ns)
             node.receive(records[next++]);
-        for (const OutputEvent& o : node.update(pmc::Time().fromNSec(tick_ns).toSec())) {
+        for (const OutputEvent& o : node.update(pmc::Time().fromNSec(tick_ns))) {
             writeEvent(out, k, o);
             ++events_written;
         }

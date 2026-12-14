@@ -1405,7 +1405,9 @@ TEST_F(SmcCustom1RuntimeTest, RepeatedFutureStageCannotDisplaceNewerPendingOrAct
             ASSERT_EQ(offerStage(t0, .100, .040, 0., .5, physical), PlannerSetpointResult::kCached);
             EXPECT_EQ(offerStage(t0, .090, .050, 0., .3, physical),
                       PlannerSetpointResult::kRejectedEffectiveTime);
-            ASSERT_EQ(controller_->mpcTrajectoryBuffer().pending().planning_time, Time(t0 + .100));
+            ASSERT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 2u);
+            ASSERT_EQ(controller_->mpcTrajectoryBuffer().pending().planning_time, Time(t0 + .090));
+            ASSERT_EQ(controller_->mpcTrajectoryBuffer().latestPending().planning_time, Time(t0 + .100));
             turn(.105);
             ASSERT_TRUE(publishedCommand(*controller_).position);
             EXPECT_DOUBLE_EQ(controller_->getSetpoint().vx, .5);
@@ -2387,6 +2389,2044 @@ TEST_F(SmcCustom1RuntimeTest, AcquisitionDeadlineExceedsTimedStartLeadSixSeconds
     EXPECT_EQ(state(), state_type::Custom1);
     EXPECT_EQ(controller_->getSetpoint().type_mask, kDefaultPvaLocalTypeMask);
     EXPECT_NEAR(controller_->getSetpoint().vx, 0.4, 1e-6);
+}
+
+TEST_F(SmcCustom1RuntimeTest, FutureStampQueuePreventsSingleSlotOverwriteRace) {
+    // Reproduce the Stage I 62.5 Hz (16 ms) control tick vs fast (~2 ms) 5 Hz DMPC publish race:
+    // setpoint k (stamp = t_k) arrives, then setpoint k+1 (stamp = t_k + 0.200 s) arrives
+    // before the 16 ms control tick at t_k + 0.008 s consumes period k.
+    // Covers three arrival timings:
+    //   0: pre-activation race (k arrives at t_k - 5 ms, k+1 arrives 2 ms later at t_k - 3 ms)
+    //   1: sub-microsecond rosbag race (k arrives at t_k - 192 ms, k+1 arrives at t_k - 140 ns)
+    //   2: boundary arrival race (k arrives at t_k, k+1 arrives 2 ms later at t_k + 2 ms)
+    for (const auto backend : {TrackingBackend::PVA_SMC, TrackingBackend::PVA_PD}) {
+        for (const int race_case : {0, 1, 2}) {
+            SCOPED_TRACE(testing::Message() << "backend=" << static_cast<int>(backend)
+                                            << " race_case=" << race_case);
+            sensor_ = SensorData{};
+            SetUp();
+            now_ = 100.0;
+            start(backend, Px4LocalLiftMode::ZeroOrderHold);
+            ControllerConfig cfg = controller_->getConfig();
+            cfg.planning_period = 0.200;
+            controller_->setConfig(cfg);
+            config_ = controller_->getConfig();
+            enterHover();
+
+            const double t_prev = now_;
+            const double t_k = t_prev + 0.200;
+            const double t_k1 = t_k + 0.200;
+            const auto update_pv = [&](double t, double x, double vx) {
+                sensor_.local_x = sensor_.vrpn_x = x;
+                sensor_.local_vx = vx;
+                sensor_.paired_local_pv = SensorData::LocalPv{
+                    Eigen::Vector3d(x, 0.0, 1.0), Eigen::Vector3d(vx, 0.0, 0.0), t,
+                    Time(t).toNSec(), sensor_.local_pv_generation};
+            };
+            const auto make_ingress = [](const Time& stamp, const Time& receipt,
+                                         double x, double vx, double ax) {
+                PositionTargetIngress in;
+                in.position = Eigen::Vector3d(x, 0.0, 1.0);
+                in.velocity = Eigen::Vector3d(vx, 0.0, 0.0);
+                in.acceleration = Eigen::Vector3d(ax, 0.0, 0.0);
+                in.type_mask = kDefaultPvaLocalTypeMask;
+                in.coordinate_frame = 1;
+                in.header_stamp = stamp;
+                in.receipt_time = receipt;
+                return in;
+            };
+
+            // Segment k-1: x(tau) = 1.0 * tau, vx = 1.0, ax = 0.0 over [t_prev, t_k].
+            update_pv(t_prev, 0.0, 1.0);
+            ASSERT_EQ(ingestPlannerSetpoint(
+                          *controller_, make_ingress(Time(t_prev), Time(t_prev), 0.0, 1.0, 0.0)),
+                      PlannerSetpointResult::kCached);
+            request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+            ASSERT_EQ(state(), state_type::Custom1);
+            update_pv(t_prev + 0.008, 0.008, 1.0);
+            at(t_prev + 0.008);
+            ASSERT_EQ(controller_->mpcTrajectoryBuffer().active().planning_time, Time(t_prev));
+
+            // Advance to last 16 ms tick before t_k (t_k - 0.008 s).
+            const double x_pre = 0.200 - 0.008;
+            update_pv(t_k - 0.008, x_pre, 1.0);
+            at(t_k - 0.008);
+            ASSERT_EQ(controller_->mpcTrajectoryBuffer().active().planning_time, Time(t_prev));
+
+            // Segment k (stamp = t_k): x0 = 0.200, vx0 = 1.00, ax = 0.10 -> at +0.2s: x=0.402, v=1.02.
+            // Segment k+1 (stamp = t_k + 0.200): x0 = 0.402, vx0 = 1.02, ax = 0.10.
+            Time receipt_k;
+            Time receipt_k1;
+            if (race_case == 0) {
+                receipt_k = Time(t_k - 0.005);
+                receipt_k1 = Time(t_k - 0.003);  // 2 ms later, still before t_k and t_k + 0.008!
+            } else if (race_case == 1) {
+                receipt_k = Time(t_k - 0.192);
+                receipt_k1 = Time().fromNSec(Time(t_k).toNSec() - 140ULL);  // exact -140 ns bag race
+            } else {
+                receipt_k = Time(t_k);
+                receipt_k1 = Time(t_k + 0.002);  // 2 ms later, before 16 ms tick at t_k + 0.008
+            }
+
+            ASSERT_EQ(ingestPlannerSetpoint(
+                          *controller_, make_ingress(Time(t_k), receipt_k, 0.200, 1.00, 0.10)),
+                      PlannerSetpointResult::kCached);
+            ASSERT_EQ(ingestPlannerSetpoint(
+                          *controller_, make_ingress(Time(t_k1), receipt_k1, 0.402, 1.02, 0.10)),
+                      PlannerSetpointResult::kCached);
+
+            if (race_case != 2) {
+                // Both k and k+1 sit queued in order; nextWake must still target t_k, not t_k+0.2.
+                EXPECT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 2u);
+                EXPECT_EQ(controller_->mpcTrajectoryBuffer().pending().planning_time, Time(t_k));
+                EXPECT_EQ(controller_->mpcTrajectoryBuffer().latestPending().planning_time, Time(t_k1));
+                const auto wake = controller_->nextWake();
+                ASSERT_TRUE(wake);
+                EXPECT_LE(*wake, t_k + 1e-6);
+            } else {
+                EXPECT_EQ(controller_->mpcTrajectoryBuffer().active().planning_time, Time(t_k));
+                EXPECT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 1u);
+                EXPECT_EQ(controller_->mpcTrajectoryBuffer().pending().planning_time, Time(t_k1));
+            }
+
+            // Step 16 ms control ticks across segment k: t_k + 0.008 .. t_k + 0.192.
+            for (int tick_idx = 0; tick_idx < 12; ++tick_idx) {
+                const double tau = 0.008 + 0.016 * tick_idx;
+                const double t = t_k + tau;
+                const double ref_x = 0.200 + 1.00 * tau + 0.5 * 0.10 * tau * tau;
+                const double ref_v = 1.00 + 0.10 * tau;
+                update_pv(t, ref_x, ref_v);
+                at(t);
+                ASSERT_EQ(state(), state_type::Custom1);
+                ASSERT_EQ(controller_->mpcTrajectoryBuffer().active().planning_time, Time(t_k));
+                ASSERT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 1u);
+                ASSERT_EQ(controller_->mpcTrajectoryBuffer().pending().planning_time, Time(t_k1));
+                const auto cmd = publishedCommand(*controller_);
+                ASSERT_TRUE(cmd.position) << "missing publish at tick_idx=" << tick_idx;
+                EXPECT_EQ(cmd.position_cmd.type_mask, kDefaultPvaLocalTypeMask);
+                EXPECT_NEAR(cmd.position_cmd.x, ref_x, 1e-8);
+                EXPECT_NEAR(cmd.position_cmd.vx, ref_v, 1e-8);
+                EXPECT_NEAR(cmd.position_cmd.ax, 0.10, 1e-6);  // ZERO spurious braking!
+            }
+
+            // Step 16 ms control ticks across segment k+1: t_k + 0.208 .. t_k + 0.392.
+            for (int tick_idx = 0; tick_idx < 12; ++tick_idx) {
+                const double tau = 0.008 + 0.016 * tick_idx;
+                const double t = t_k1 + tau;
+                const double ref_x = 0.402 + 1.02 * tau + 0.5 * 0.10 * tau * tau;
+                const double ref_v = 1.02 + 0.10 * tau;
+                update_pv(t, ref_x, ref_v);
+                at(t);
+                ASSERT_EQ(state(), state_type::Custom1);
+                ASSERT_EQ(controller_->mpcTrajectoryBuffer().active().planning_time, Time(t_k1));
+                EXPECT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+                const auto cmd = publishedCommand(*controller_);
+                ASSERT_TRUE(cmd.position) << "missing publish on k+1 tick_idx=" << tick_idx;
+                EXPECT_EQ(cmd.position_cmd.type_mask, kDefaultPvaLocalTypeMask);
+                EXPECT_NEAR(cmd.position_cmd.x, ref_x, 1e-8);
+                EXPECT_NEAR(cmd.position_cmd.vx, ref_v, 1e-8);
+                EXPECT_NEAR(cmd.position_cmd.ax, 0.10, 1e-6);  // ZERO spurious braking!
+            }
+        }
+    }
+}
+
+TEST_F(SmcCustom1RuntimeTest, FutureStampQueueSafetyInvariants) {
+    const auto make_ingress = [](double stamp_s, double receipt_s, double x, double vx) {
+        PositionTargetIngress in;
+        in.position = Eigen::Vector3d(x, 0.0, 1.0);
+        in.velocity = Eigen::Vector3d(vx, 0.0, 0.0);
+        in.acceleration = Eigen::Vector3d::Zero();
+        in.type_mask = kDefaultPvaLocalTypeMask;
+        in.coordinate_frame = 1;
+        in.header_stamp = Time(stamp_s);
+        in.receipt_time = Time(receipt_s);
+        return in;
+    };
+
+    // 1. Mode exit (Custom1 -> Hover) clears the pending queue and active stage cleanly.
+    {
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 100.0;
+        start(TrackingBackend::PVA_SMC, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+
+        const double t0 = now_;
+        sensor_.paired_local_pv = SensorData::LocalPv{
+            Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(), t0, Time(t0).toNSec(),
+            sensor_.local_pv_generation};
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_ingress(t0, t0, 0.0, 0.5)),
+                  PlannerSetpointResult::kCached);
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+        at(t0 + 0.02);
+        ASSERT_EQ(controller_->mpcTrajectoryBuffer().active().planning_time, Time(t0));
+
+        // Enqueue 3 strictly future stages before exiting to Hover.
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_ingress(t0 + 0.20, t0 + 0.02, 0.10, 0.8)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_ingress(t0 + 0.40, t0 + 0.02, 0.26, 0.8)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_ingress(t0 + 0.60, t0 + 0.02, 0.42, 0.8)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 3u);
+
+        ASSERT_TRUE(controller_->postCommand(FlightCommand::Hover, t0 + 0.04));
+        at(t0 + 0.04);
+        ASSERT_EQ(state(), state_type::Hover);
+        EXPECT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+        EXPECT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 0u);
+        EXPECT_FALSE(controller_->mpcTrajectoryBuffer().active().is_valid);
+
+        // Re-entering Custom1 without new setpoints must hold safe zero-velocity hover
+        // across the old pre-exit timestamps (zero leaked motion from cleared queue).
+        sensor_.paired_local_pv->rx_s = t0 + 0.06;
+        ASSERT_TRUE(controller_->postCommand(FlightCommand::Track, t0 + 0.06));
+        at(t0 + 0.06);
+        ASSERT_EQ(state(), state_type::Custom1);
+        for (const double dt : {0.22, 0.42, 0.62}) {
+            sensor_.paired_local_pv->rx_s = t0 + dt;
+            at(t0 + dt);
+            ASSERT_EQ(state(), state_type::Custom1);
+            EXPECT_EQ(controller_->getSetpoint().type_mask, kHoverPositionVelocityTypeMask);
+            EXPECT_DOUBLE_EQ(controller_->getSetpoint().vx, 0.0);
+        }
+    }
+
+    // 2. Stale/expired setpoints still trigger the crash-isolation watchdog (Custom1 -> Hover).
+    {
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 200.0;
+        start(TrackingBackend::PVA_SMC, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        cfg.safety.paired_pva_reference_grace_periods = 3.0;  // 0.60 s total grace (0.2 nom + 0.4 brake)
+        cfg.safety.max_paired_pva_dropout_s = 0.40;           // 1.00 s total from last segment start
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+
+        const double t0 = now_;
+        sensor_.paired_local_pv = SensorData::LocalPv{
+            Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(), t0, Time(t0).toNSec(),
+            sensor_.local_pv_generation};
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_ingress(t0, t0, 0.0, 0.5)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_ingress(t0 + 0.20, t0 + 0.002, 0.10, 0.5)),
+                  PlannerSetpointResult::kCached);
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+
+        // Consume both queued segments cleanly, then let the planner go silent.
+        sensor_.paired_local_pv->rx_s = t0 + 0.016;
+        at(t0 + 0.016);
+        ASSERT_EQ(controller_->mpcTrajectoryBuffer().active().planning_time, Time(t0));
+        sensor_.paired_local_pv->rx_s = t0 + 0.216;
+        at(t0 + 0.216);
+        ASSERT_EQ(controller_->mpcTrajectoryBuffer().active().planning_time, Time(t0 + 0.20));
+        ASSERT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+
+        // Advance via nextWake() until watchdog escalates Custom1 -> Hover.
+        const double last_start = t0 + 0.20;
+        const double grace_end = last_start + 0.60;  // 3 * 0.20 s
+        bool saw_braking = false;
+        bool saw_frozen_hold = false;
+        double t = t0 + 0.216;
+        for (int step = 0; step < 200 && state() == state_type::Custom1; ++step) {
+            const auto due = controller_->nextWake();
+            ASSERT_TRUE(due);
+            t = *due;
+            sensor_.paired_local_pv->rx_s = t;
+            at(t);
+            const auto cmd = publishedCommand(*controller_);
+            if (t > last_start + 0.20 + 1e-6 && t <= grace_end - 1e-6 && cmd.position) {
+                saw_braking = true;
+                EXPECT_LT(cmd.position_cmd.vx, 0.5);
+                EXPECT_GE(cmd.position_cmd.vx, 0.0);
+            }
+            if (t > grace_end + 1e-6 && cmd.position) {
+                saw_frozen_hold = true;
+                EXPECT_EQ(cmd.position_cmd.type_mask, kHoverPositionVelocityTypeMask);
+                EXPECT_DOUBLE_EQ(cmd.position_cmd.vx, 0.0);
+            }
+        }
+        EXPECT_TRUE(saw_braking);
+        EXPECT_TRUE(saw_frozen_hold);
+        EXPECT_EQ(state(), state_type::Hover);
+        EXPECT_NEAR(t - last_start, 1.00, 0.03);
+        EXPECT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+        EXPECT_FALSE(controller_->mpcTrajectoryBuffer().active().is_valid);
+    }
+
+    // 3. Duplicate / superseded timestamps (stamp_new <= stamp_queued) overwrite/prune cleanly,
+    //    and PVA_SMC ingress rejects duplicate/out-of-order replays while permitting rewind prune.
+    {
+        MpcTrajectoryBuffer buf;
+        const auto mk = [](double stamp_s, double vx) {
+            MpcTrajectoryState s;
+            s.is_valid = true;
+            s.coordinate_frame = 1;
+            s.planning_time = Time(stamp_s);
+            s.position_k = Eigen::Vector3d(0.0, 0.0, 1.0);
+            s.velocity_k = Eigen::Vector3d(vx, 0.0, 0.0);
+            return s;
+        };
+        ASSERT_TRUE(buf.enqueuePending(mk(10.2, 0.2)));
+        ASSERT_TRUE(buf.enqueuePending(mk(10.4, 0.4)));
+        ASSERT_TRUE(buf.enqueuePending(mk(10.6, 0.6)));
+        ASSERT_EQ(buf.pendingCount(), 3u);
+
+        // Duplicate timestamp == tail overwrites tail cleanly without duplicating.
+        ASSERT_TRUE(buf.enqueuePending(mk(10.6, 0.9)));
+        EXPECT_EQ(buf.pendingCount(), 3u);
+        EXPECT_EQ(buf.pending().planning_time, Time(10.2));
+        EXPECT_EQ(buf.latestPending().planning_time, Time(10.6));
+        EXPECT_DOUBLE_EQ(buf.latestPending().velocity_k.x(), 0.9);
+
+        // Superseded timestamp <= queued entries prunes all entries >= stamp_new.
+        ASSERT_TRUE(buf.enqueuePending(mk(10.3, 0.7)));
+        EXPECT_EQ(buf.pendingCount(), 2u);
+        EXPECT_EQ(buf.pending().planning_time, Time(10.2));
+        EXPECT_EQ(buf.latestPending().planning_time, Time(10.3));
+        EXPECT_DOUBLE_EQ(buf.latestPending().velocity_k.x(), 0.7);
+
+        // Earlier timestamp <= front prunes the entire queue and replaces cleanly.
+        ASSERT_TRUE(buf.enqueuePending(mk(10.1, 0.1)));
+        EXPECT_EQ(buf.pendingCount(), 1u);
+        EXPECT_EQ(buf.pending().planning_time, Time(10.1));
+        EXPECT_DOUBLE_EQ(buf.pending().velocity_k.x(), 0.1);
+
+        // Through ingestPlannerSetpoint on PVA_SMC: duplicate/older stamps are rejected without
+        // clobbering queued entries, while a sim clock rewind prunes the old epoch cleanly.
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 300.0;
+        start(TrackingBackend::PVA_SMC, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+        const double t0 = now_;
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_ingress(t0 + 0.20, t0, 0.0, 0.4)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_ingress(t0 + 0.40, t0, 0.08, 0.5)),
+                  PlannerSetpointResult::kCached);
+        EXPECT_EQ(ingestPlannerSetpoint(*controller_, make_ingress(t0 + 0.40, t0 + 0.01, 0.08, 0.9)),
+                  PlannerSetpointResult::kRejectedEffectiveTime);
+        EXPECT_EQ(ingestPlannerSetpoint(*controller_, make_ingress(t0 + 0.20, t0 + 0.01, 0.0, 0.9)),
+                  PlannerSetpointResult::kRejectedEffectiveTime);
+        EXPECT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 2u);
+        EXPECT_DOUBLE_EQ(controller_->mpcTrajectoryBuffer().pending().velocity_k.x(), 0.4);
+        EXPECT_DOUBLE_EQ(controller_->mpcTrajectoryBuffer().latestPending().velocity_k.x(), 0.5);
+        // Sim clock rewind (-4 s) opens a new epoch and prunes stale future-epoch entries.
+        EXPECT_EQ(ingestPlannerSetpoint(*controller_, make_ingress(t0 - 4.0, t0 - 4.0, 0.0, 0.2)),
+                  PlannerSetpointResult::kCached);
+        EXPECT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 1u);
+        EXPECT_EQ(controller_->mpcTrajectoryBuffer().pending().planning_time, Time(t0 - 4.0));
+    }
+
+    // 4. Queue capacity is strictly bounded (<= MpcTrajectoryBuffer::kMaxPending == 8).
+    {
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 400.0;
+        start(TrackingBackend::PVA_SMC, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+
+        const double t0 = now_;
+        static_assert(MpcTrajectoryBuffer::kMaxPending <= 8,
+                      "pending queue capacity must remain strictly bounded");
+        for (size_t i = 1; i <= 16; ++i) {
+            const double stamp_s = t0 + 0.200 * static_cast<double>(i);
+            const auto res = ingestPlannerSetpoint(
+                *controller_, make_ingress(stamp_s, t0, 0.0, 0.1 * static_cast<double>(i)));
+            if (i <= MpcTrajectoryBuffer::kMaxPending) {
+                EXPECT_EQ(res, PlannerSetpointResult::kCached) << "i=" << i;
+            } else {
+                EXPECT_EQ(res, PlannerSetpointResult::kRejectedEffectiveTime) << "i=" << i;
+            }
+            EXPECT_LE(controller_->mpcTrajectoryBuffer().pendingCount(),
+                      MpcTrajectoryBuffer::kMaxPending);
+        }
+        EXPECT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), MpcTrajectoryBuffer::kMaxPending);
+        EXPECT_EQ(controller_->mpcTrajectoryBuffer().pending().planning_time, Time(t0 + 0.200));
+        EXPECT_EQ(controller_->mpcTrajectoryBuffer().latestPending().planning_time,
+                  Time(t0 + 0.200 * static_cast<double>(MpcTrajectoryBuffer::kMaxPending)));
+
+        // Promoting sequentially consumes all 8 contiguous queued segments in order.
+        for (size_t i = 1; i <= MpcTrajectoryBuffer::kMaxPending; ++i) {
+            const double stamp_s = t0 + 0.200 * static_cast<double>(i);
+            EXPECT_TRUE(promoteTrajectorySample(controller_->mpcTrajectoryBuffer(), Time(stamp_s),
+                                                TrackingBackend::PVA_SMC,
+                                                Px4LocalLiftMode::ZeroOrderHold));
+            EXPECT_EQ(controller_->mpcTrajectoryBuffer().active().planning_time, Time(stamp_s));
+            EXPECT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(),
+                      MpcTrajectoryBuffer::kMaxPending - i);
+        }
+        EXPECT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+    }
+}
+
+TEST_F(SmcCustom1RuntimeTest, GridAlignedPublishCadenceEliminatesSimClockAliasing) {
+    // 1. PVA_SMC (100 Hz / 10 ms) under xsim's discrete 8.0 ms (125 Hz) /clock at UTC epoch
+    //    must average exact 100.0 Hz (not alias to 62.5 Hz / 16 ms).
+    {
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 1797136180.0;
+        start(TrackingBackend::PVA_SMC, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+
+        const double t0 = now_;
+        const auto refresh_pv = [&](double t) {
+            sensor_.paired_local_pv = SensorData::LocalPv{
+                Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(), t, Time(t).toNSec(),
+                sensor_.local_pv_generation};
+        };
+        const auto feed_plan = [&](double stamp_s, double receipt_s) {
+            PositionTargetIngress in;
+            in.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+            in.type_mask = kDefaultPvaLocalTypeMask;
+            in.coordinate_frame = 1;
+            in.header_stamp = Time(stamp_s);
+            in.receipt_time = Time(receipt_s);
+            ASSERT_EQ(ingestPlannerSetpoint(*controller_, in), PlannerSetpointResult::kCached);
+        };
+        refresh_pv(t0);
+        feed_plan(t0, t0);
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+
+        int publishes = 0;
+        double last_pub = t0;
+        double max_dt = 0.0;
+        double next_plan_s = t0 + 0.200;
+        for (int step = 1; step <= 250; ++step) {  // 250 * 8 ms = 2.000 s
+            const double t = t0 + 0.008 * static_cast<double>(step);
+            refresh_pv(t);
+            if (t + 0.008 >= next_plan_s) {
+                feed_plan(next_plan_s, t);
+                next_plan_s += 0.200;
+            }
+            at(t);
+            ASSERT_EQ(state(), state_type::Custom1);
+            if (publishedCommand(*controller_).position) {
+                ++publishes;
+                max_dt = std::max(max_dt, t - last_pub);
+                last_pub = t;
+            }
+        }
+        // 2.000 s at 100 Hz = ~200 publishes (old bug produced 125 = 62.5 Hz).
+        EXPECT_GE(publishes, 198);
+        EXPECT_LE(publishes, 205);
+        EXPECT_LE(max_dt, 0.017);
+    }
+
+    // 2. Streaming DFBC (100 Hz / 10 ms) under xsim's discrete 8.0 ms /clock at UTC epoch
+    //    must average exact 100.0 Hz (not alias to 62.5 Hz / 16 ms).
+    {
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 1797136180.0;
+        start(TrackingBackend::DFBC, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.dfbc.reference_source = DfbcReferenceSource::PLANNER_SETPOINT;
+        cfg.nmpc.control_period = 0.010;
+        cfg.planning_period = 0.200;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+
+        const double t0 = now_;
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+
+        int attitude_publishes = 0;
+        for (int step = 1; step <= 250; ++step) {  // 2.000 s at 8 ms /clock
+            const double t = t0 + 0.008 * static_cast<double>(step);
+            PositionTargetIngress in;
+            in.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+            in.type_mask = kDefaultPvaLocalTypeMask;
+            in.coordinate_frame = 1;
+            in.header_stamp = Time(t);
+            in.receipt_time = Time(t);
+            ASSERT_EQ(ingestPlannerSetpoint(*controller_, in), PlannerSetpointResult::kCached);
+            at(t);
+            ASSERT_EQ(state(), state_type::Custom1);
+            if (publishedCommand(*controller_).attitude) {
+                ++attitude_publishes;
+            }
+        }
+        EXPECT_GE(attitude_publishes, 198);
+        EXPECT_LE(attitude_publishes, 202);
+    }
+
+    // 3. PX4_LOCAL (30 Hz / 33.33 ms) under 8.0 ms /clock averages 30.0 Hz (not 25.0 Hz).
+    {
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 1797136180.0;
+        start(TrackingBackend::PX4_LOCAL, Px4LocalLiftMode::Legacy);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+
+        const double t0 = now_;
+        cache(Time(t0), Time(t0), Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+              Eigen::Vector3d::Zero());
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+
+        int publishes = 0;
+        for (int step = 1; step <= 250; ++step) {  // 2.000 s at 8 ms /clock
+            const double t = t0 + 0.008 * static_cast<double>(step);
+            if (step % 10 == 0) {
+                cache(Time(t), Time(t), Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+                      Eigen::Vector3d::Zero());
+            }
+            at(t);
+            ASSERT_EQ(state(), state_type::Custom1);
+            if (publishedCommand(*controller_).position) {
+                ++publishes;
+            }
+        }
+        // 2.000 s at 30 Hz = 60 publishes (old bug produced 50 = 25.0 Hz).
+        EXPECT_GE(publishes, 59);
+        EXPECT_LE(publishes, 61);
+    }
+
+    // 4. Physical wall-clock jitter (+0.25 ms late OS timer wakeups) stays drift-free at 100.0 Hz,
+    //    and a 100 ms stall snaps without burst replay.
+    {
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 100.0;
+        start(TrackingBackend::PVA_SMC, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+
+        const double t0 = now_;
+        const double mono0 = 50.0;
+        sensor_.current_monotonic_s = mono0;
+        sensor_.paired_local_pv = SensorData::LocalPv{
+            Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(), t0, Time(t0).toNSec(),
+            sensor_.local_pv_generation, mono0};
+        PositionTargetIngress init;
+        init.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+        init.type_mask = kDefaultPvaLocalTypeMask;
+        init.coordinate_frame = 1;
+        init.header_stamp = init.receipt_time = Time(t0);
+        init.steady_receipt_s = mono0;
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, init), PlannerSetpointResult::kCached);
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+
+        // Drive via nextWake() + 0.25 ms OS latency for 2.0 s of monotonic time.
+        double t = t0;
+        double mono = mono0;
+        double next_plan_offset = 0.200;
+        int publishes = 0;
+        for (int iter = 0; iter < 400 && (mono - mono0) < 2.0; ++iter) {
+            const auto due = controller_->nextWake();
+            ASSERT_TRUE(due);
+            const double dt = std::max(0.0, *due - t) + 0.00025;  // +0.25 ms wakeup jitter
+            t += dt;
+            mono += dt;
+            sensor_.current_monotonic_s = mono;
+            sensor_.paired_local_pv = SensorData::LocalPv{
+                Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(), t, Time(t).toNSec(),
+                sensor_.local_pv_generation, mono};
+            if (mono - mono0 >= next_plan_offset - 0.01) {
+                PositionTargetIngress next = init;
+                next.header_stamp = Time(t0 + next_plan_offset);
+                next.receipt_time = Time(t);
+                next.steady_receipt_s = mono;
+                ASSERT_EQ(ingestPlannerSetpoint(*controller_, next), PlannerSetpointResult::kCached);
+                next_plan_offset += 0.200;
+            }
+            at(t);
+            ASSERT_EQ(state(), state_type::Custom1);
+            if (publishedCommand(*controller_).position) {
+                ++publishes;
+            }
+        }
+        EXPECT_GE(publishes, 198);
+        EXPECT_LE(publishes, 205);
+
+        // Simulate a 100 ms stall: post-stall tick publishes once, then does NOT burst-replay
+        // missed ticks (no publish at +5 ms), and resumes clean 100 Hz cadence at +10.5 ms.
+        t += 0.100;
+        mono += 0.100;
+        sensor_.current_monotonic_s = mono;
+        sensor_.paired_local_pv = SensorData::LocalPv{
+            Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(), t, Time(t).toNSec(),
+            sensor_.local_pv_generation, mono};
+        at(t);
+        ASSERT_TRUE(publishedCommand(*controller_).position);
+        t += 0.005;
+        mono += 0.005;
+        sensor_.current_monotonic_s = mono;
+        sensor_.paired_local_pv->rx_s = t;
+        sensor_.paired_local_pv->pair_receipt_monotonic_s = mono;
+        at(t);
+        EXPECT_FALSE(publishedCommand(*controller_).position);
+        t += 0.0055;
+        mono += 0.0055;
+        sensor_.current_monotonic_s = mono;
+        sensor_.paired_local_pv->rx_s = t;
+        sensor_.paired_local_pv->pair_receipt_monotonic_s = mono;
+        at(t);
+        EXPECT_TRUE(publishedCommand(*controller_).position);
+    }
+}
+
+TEST_F(SmcCustom1RuntimeTest, SteadyProjectionPromotesDuePendingBeforeProjectingNext) {
+    // P0 #1: Wall-to-steady drift of -60 ms before s1 activates (within the 100 ms use_header guard)
+    // must keep exact 200 ms spacing between s1, s2, and s3 across BOTH arrival orderings.
+    const auto make_phys = [](double header_s, double receipt_s, double steady_s, double x) {
+        PositionTargetIngress in;
+        in.position = Eigen::Vector3d(x, 0.0, 1.0);
+        in.velocity = Eigen::Vector3d(0.5, 0.0, 0.0);
+        in.acceleration = Eigen::Vector3d::Zero();
+        in.type_mask = kDefaultPvaLocalTypeMask;
+        in.coordinate_frame = 1;
+        in.header_stamp = Time(header_s);
+        in.receipt_time = Time(receipt_s);
+        in.steady_receipt_s = steady_s;
+        return in;
+    };
+
+    // Case A: s2 arrives AT s1's activation boundary before any tick promoted s1.
+    {
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 1000.0;
+        start(TrackingBackend::PVA_SMC, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_phys(1000.200, 1000.000, 10.000, 0.0)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 1u);
+
+        // Wall drifts -60 ms relative to steady (offset 990.000 -> 989.940); s2 arrives when s1 is due.
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_phys(1000.400, 1000.200, 10.260, 0.1)),
+                  PlannerSetpointResult::kCached);
+        const auto& buf = controller_->mpcTrajectoryBuffer();
+        ASSERT_TRUE(buf.active().is_valid);
+        ASSERT_TRUE(buf.active().steady_stage_start_s.has_value());
+        EXPECT_NEAR(*buf.active().steady_stage_start_s, 10.260, 1e-9);
+        EXPECT_NEAR(buf.active().receipt_wall_minus_steady_s, 989.940, 1e-9);
+        ASSERT_EQ(buf.pendingCount(), 1u);
+        ASSERT_TRUE(buf.pending().steady_stage_start_s.has_value());
+        EXPECT_NEAR(*buf.pending().steady_stage_start_s, 10.460, 1e-9);
+        EXPECT_NEAR(*buf.pending().steady_stage_start_s - *buf.active().steady_stage_start_s,
+                    0.200, 1e-9);
+
+        // s3 follows at exact +200 ms spacing from s2.
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_phys(1000.600, 1000.205, 10.265, 0.2)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(buf.pendingCount(), 2u);
+        ASSERT_TRUE(buf.latestPending().steady_stage_start_s.has_value());
+        EXPECT_NEAR(*buf.latestPending().steady_stage_start_s, 10.660, 1e-9);
+    }
+
+    // Case B: s2 arrives AFTER the -60 ms drift but BEFORE s1 activates, then s1 activates and shifts s2.
+    {
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 1000.0;
+        start(TrackingBackend::PVA_SMC, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_phys(1000.200, 1000.000, 10.000, 0.0)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_phys(1000.400, 1000.100, 10.160, 0.1)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 2u);
+
+        // Activate s1 at (1000.200, 10.260): s2 shifts +60 ms and keeps exact offset 989.940 (no double shift).
+        ASSERT_TRUE(promoteTrajectorySample(controller_->mpcTrajectoryBuffer(), Time(1000.200),
+                                            TrackingBackend::PVA_SMC,
+                                            Px4LocalLiftMode::ZeroOrderHold, 10.260));
+        const auto& buf = controller_->mpcTrajectoryBuffer();
+        ASSERT_TRUE(buf.active().steady_stage_start_s.has_value());
+        ASSERT_TRUE(buf.pending().steady_stage_start_s.has_value());
+        EXPECT_NEAR(*buf.active().steady_stage_start_s, 10.260, 1e-9);
+        EXPECT_NEAR(*buf.pending().steady_stage_start_s, 10.460, 1e-9);
+        EXPECT_NEAR(buf.pending().receipt_wall_minus_steady_s, 989.940, 1e-9);
+
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_phys(1000.600, 1000.205, 10.265, 0.2)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_TRUE(buf.latestPending().steady_stage_start_s.has_value());
+        EXPECT_NEAR(*buf.latestPending().steady_stage_start_s, 10.660, 1e-9);
+    }
+}
+
+TEST_F(SmcCustom1RuntimeTest, ExactNanosecondClockEliminatesUtcRoundingHoldsAndFiveMsJitter) {
+    // Pick a UTC timestamp that demonstrably rounds downward through IEEE-754 double (~100 ns loss).
+    const Time t_utc_round_down(1797136182U, 361395131U);
+    ASSERT_LT(Time(t_utc_round_down.toSec()).toNSec(), t_utc_round_down.toNSec());
+
+    // Subtest A: PX4_LOCAL Legacy same-tick planner setpoint via ControllerDriver::update(Time)
+    // must NEVER trigger spurious tm=3520 zero-velocity hover holds at UTC epoch.
+    {
+        SensorData sd;
+        sd.local_pos_stats.is_active = sd.local_velocity_stats.is_active = true;
+        sd.imu_stats.is_active = sd.state_stats.is_active = true;
+        sd.vrpn_pose_stats.is_active = true;
+        sd.fcu_connected = true;
+        sd.fcu_mode = "ALTCTL";
+        sd.local_z = sd.vrpn_z = sd.z = 1.0;
+        sd.local_qw = sd.vrpn_qw = sd.qw = 1.0;
+        ControllerDriver driver(sd);
+        ControllerConfig cfg;
+        cfg.tracking_backend = TrackingBackend::PX4_LOCAL;
+        cfg.px4_local_lift = Px4LocalLiftMode::Legacy;
+        cfg.takeoff_altitude = 1.0;
+        cfg.planning_period = 0.200;
+        driver.controller().setConfig(cfg);
+        Time t = t_utc_round_down - Duration(2.0);
+        driver.start(t);
+
+        const auto drive_step = [&](const Time& now_t) {
+            const double sec = now_t.toSec();
+            for (const auto s : {SensorStream::LocalPose, SensorStream::LocalVelocity,
+                                 SensorStream::Imu, SensorStream::State, SensorStream::Pose}) {
+                driver.statistics().observe(s, now_t);
+            }
+            test::receiveGroundBackendInputs(sd, sec);
+            driver.update(now_t);
+        };
+        const auto advance_ms = [&](uint64_t ms) {
+            t = Time().fromNSec(t.toNSec() + ms * 1000000ULL);
+            drive_step(t);
+        };
+
+        drive_step(t);
+        ASSERT_EQ(driver.controller().flightState(), FlightState::Ready);
+        ASSERT_TRUE(driver.controller().postCommand(FlightCommand::Takeoff, t.toSec()));
+        advance_ms(20);
+        sd.fcu_mode = "ALTCTL";
+        advance_ms(20);
+        advance_ms(20);
+        sd.fcu_mode = "OFFBOARD";
+        advance_ms(20);
+        sd.fcu_armed = true;
+        advance_ms(20);
+        for (int i = 0; i < 6; ++i) {
+            sd.local_z = sd.vrpn_z = sd.z = driver.controller().getSetpoint().z;
+            advance_ms(20);
+        }
+        ASSERT_EQ(driver.controller().flightState(), FlightState::Hover);
+        ASSERT_TRUE(driver.controller().postCommand(FlightCommand::Track, t.toSec()));
+        advance_ms(20);
+        ASSERT_EQ(driver.controller().flightState(), FlightState::Custom1);
+
+        // Jump straight to t_utc_round_down and feed 50 same-tick setpoints at 40 ms spacing.
+        t = t_utc_round_down;
+        int valid_tracking_publishes = 0;
+        int spurious_hover_holds = 0;
+        for (int i = 0; i < 50; ++i) {
+            const Time now_i = Time().fromNSec(t.toNSec() + static_cast<uint64_t>(i) * 40000000ULL);
+            PositionTargetIngress in;
+            in.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+            in.velocity = Eigen::Vector3d(0.5, 0.0, 0.0);
+            in.type_mask = kDefaultPvaLocalTypeMask;
+            in.coordinate_frame = 1;
+            in.header_stamp = now_i;
+            in.receipt_time = now_i;
+            ASSERT_EQ(ingestPlannerSetpoint(driver.controller(), in), PlannerSetpointResult::kCached);
+            drive_step(now_i);
+            ASSERT_EQ(driver.controller().flightState(), FlightState::Custom1);
+            const auto out = publishedCommand(driver.controller());
+            ASSERT_TRUE(out.position) << "missing publish at step " << i;
+            if (out.position_cmd.type_mask == kHoverPositionVelocityTypeMask) {
+                ++spurious_hover_holds;
+            } else {
+                ++valid_tracking_publishes;
+                EXPECT_DOUBLE_EQ(out.position_cmd.vx, 0.5);
+            }
+        }
+        EXPECT_EQ(spurious_hover_holds, 0);
+        EXPECT_EQ(valid_tracking_publishes, 50);
+        driver.stop();
+    }
+
+    // Subtest B: Exact 5 ms clock at UTC epoch 1797136182.361395131 must produce EXACT 10.000000 ms
+    // intervals (ZERO 5 ms / ZERO 15 ms jitter) for BOTH PVA_SMC and streaming DFBC, with exact nextWake.
+    for (const auto backend : {TrackingBackend::PVA_SMC, TrackingBackend::DFBC}) {
+        SCOPED_TRACE(static_cast<int>(backend));
+        SensorData sd;
+        sd.local_pos_stats.is_active = sd.local_velocity_stats.is_active = true;
+        sd.imu_stats.is_active = sd.state_stats.is_active = true;
+        sd.uav_state_estimate_stats.is_active = sd.vrpn_pose_stats.is_active = true;
+        sd.uav_state_estimator_state = state_estimate::STATE_RUNNING;
+        sd.fcu_connected = true;
+        sd.fcu_mode = "ALTCTL";
+        sd.local_z = sd.vrpn_z = sd.z = 1.0;
+        sd.local_qw = sd.vrpn_qw = sd.qw = 1.0;
+        sd.hover_thrust_estimate_available = true;
+        sd.hover_thrust_estimate = 0.4;
+        ControllerDriver driver(sd);
+        ControllerConfig cfg;
+        cfg.tracking_backend = backend;
+        cfg.px4_local_lift = Px4LocalLiftMode::ZeroOrderHold;
+        cfg.dfbc.reference_source = DfbcReferenceSource::PLANNER_SETPOINT;
+        cfg.nmpc.control_period = 0.010;
+        cfg.nmpc.hover_thrust_enabled = true;
+        cfg.nmpc.enable_timing_log = false;
+        cfg.takeoff_altitude = 1.0;
+        cfg.planning_period = 0.200;
+        driver.controller().setConfig(cfg);
+        Time t = t_utc_round_down - Duration(2.0);
+        driver.start(t);
+
+        const auto drive_step = [&](const Time& now_t) {
+            const double sec = now_t.toSec();
+            for (const auto s : {SensorStream::Estimate, SensorStream::LocalPose,
+                                 SensorStream::LocalVelocity, SensorStream::Imu,
+                                 SensorStream::State, SensorStream::Pose}) {
+                driver.statistics().observe(s, now_t);
+            }
+            test::receiveGroundBackendInputs(sd, sec);
+            sd.hover_thrust_estimate_stamp = sec;
+            sd.paired_local_pv = SensorData::LocalPv{
+                Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+                sec, now_t.toNSec(), sd.local_pv_generation, 0.0};
+            driver.update(now_t);
+        };
+        const auto advance_ms = [&](uint64_t ms) {
+            t = Time().fromNSec(t.toNSec() + ms * 1000000ULL);
+            drive_step(t);
+        };
+
+        drive_step(t);
+        ASSERT_EQ(driver.controller().flightState(), FlightState::Ready);
+        ASSERT_TRUE(driver.controller().postCommand(FlightCommand::Takeoff, t.toSec()));
+        advance_ms(20);
+        sd.fcu_mode = "ALTCTL";
+        advance_ms(20);
+        advance_ms(20);
+        sd.fcu_mode = "OFFBOARD";
+        advance_ms(20);
+        sd.fcu_armed = true;
+        advance_ms(20);
+        for (int i = 0; i < 6; ++i) {
+            sd.local_z = sd.vrpn_z = sd.z = driver.controller().getSetpoint().z;
+            advance_ms(20);
+        }
+        ASSERT_EQ(driver.controller().flightState(), FlightState::Hover);
+        ASSERT_TRUE(driver.controller().postCommand(FlightCommand::Track, t.toSec()));
+        advance_ms(20);
+        ASSERT_EQ(driver.controller().flightState(), FlightState::Custom1);
+
+        // Start 5 ms clock run at exact UTC timestamp t_utc_round_down.
+        const uint64_t t0_ns = t_utc_round_down.toNSec();
+        PositionTargetIngress init_plan;
+        init_plan.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+        init_plan.type_mask = kDefaultPvaLocalTypeMask;
+        init_plan.coordinate_frame = 1;
+        init_plan.header_stamp = t_utc_round_down;
+        init_plan.receipt_time = t_utc_round_down;
+        ASSERT_EQ(ingestPlannerSetpoint(driver.controller(), init_plan),
+                  PlannerSetpointResult::kCached);
+        drive_step(t_utc_round_down);
+        ASSERT_EQ(driver.controller().flightState(), FlightState::Custom1);
+
+        std::vector<uint64_t> pub_times_ns;
+        const auto initial_out = publishedCommand(driver.controller());
+        if (backend == TrackingBackend::DFBC ? initial_out.attitude : initial_out.position) {
+            pub_times_ns.push_back(t0_ns);
+        }
+        ASSERT_EQ(pub_times_ns.size(), 1u);
+        const auto first_wake = driver.nextWake(false);
+        ASSERT_TRUE(first_wake);
+        EXPECT_EQ(*first_wake, t0_ns + 10000000ULL);
+
+        uint64_t next_plan_ns = t0_ns + 200000000ULL;
+        for (uint64_t step = 1; step <= 400; ++step) {  // 400 * 5 ms = 2.000 s
+            const uint64_t now_ns = t0_ns + step * 5000000ULL;
+            const Time now_t = Time().fromNSec(now_ns);
+            if (now_ns == next_plan_ns) {
+                PositionTargetIngress next_plan = init_plan;
+                next_plan.header_stamp = now_t;
+                next_plan.receipt_time = now_t;
+                ASSERT_EQ(ingestPlannerSetpoint(driver.controller(), next_plan),
+                          PlannerSetpointResult::kCached);
+                next_plan_ns += 200000000ULL;
+            }
+            drive_step(now_t);
+            ASSERT_EQ(driver.controller().flightState(), FlightState::Custom1);
+            const auto out = publishedCommand(driver.controller());
+            const bool published = (backend == TrackingBackend::DFBC) ? out.attitude : out.position;
+            if (published) {
+                pub_times_ns.push_back(now_ns);
+            }
+        }
+        // Expect exact 201 publishes (t0 + 200 * 10 ms), EVERY interval == 10,000,000 ns!
+        ASSERT_EQ(pub_times_ns.size(), 201u);
+        int exact_10ms = 0;
+        int non_10ms = 0;
+        for (size_t i = 1; i < pub_times_ns.size(); ++i) {
+            const uint64_t dt_ns = pub_times_ns[i] - pub_times_ns[i - 1];
+            if (dt_ns == 10000000ULL) {
+                ++exact_10ms;
+            } else {
+                ++non_10ms;
+            }
+        }
+        EXPECT_EQ(exact_10ms, 200);
+        EXPECT_EQ(non_10ms, 0);
+        driver.stop();
+    }
+}
+
+TEST_F(SmcCustom1RuntimeTest, EffectiveTimeBackendsRejectOlderDuplicatesWithoutPruningPending) {
+    // P1 #3: Monotonic/replay rejection must protect DFBC, SMC, and PX4_LOCAL ZeroOrderHold
+    // so an older/duplicate packet NEVER prunes newer queued future stages.
+    for (const auto backend :
+         {TrackingBackend::DFBC, TrackingBackend::SMC, TrackingBackend::PX4_LOCAL}) {
+        SCOPED_TRACE(static_cast<int>(backend));
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 100.0;
+        start(backend, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        cfg.dfbc.reference_source = DfbcReferenceSource::PLANNER_SETPOINT;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+
+        const auto make_stage = [](double header_s, double receipt_s, double vx) {
+            PositionTargetIngress in;
+            in.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+            in.velocity = Eigen::Vector3d(vx, 0.0, 0.0);
+            in.type_mask = kDefaultPvaLocalTypeMask;
+            in.coordinate_frame = 1;
+            in.header_stamp = Time(header_s);
+            in.receipt_time = Time(receipt_s);
+            return in;
+        };
+
+        const double t0 = now_;
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_stage(t0 + 0.20, t0, 0.2)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_stage(t0 + 0.40, t0 + 0.002, 0.4)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 2u);
+
+        // Exact duplicate, older future stage, and expired past stage must ALL be rejected
+        // while keeping both queued future stages intact.
+        EXPECT_EQ(ingestPlannerSetpoint(*controller_, make_stage(t0 + 0.40, t0 + 0.010, 0.9)),
+                  PlannerSetpointResult::kRejectedEffectiveTime);
+        EXPECT_EQ(ingestPlannerSetpoint(*controller_, make_stage(t0 + 0.20, t0 + 0.010, 0.8)),
+                  PlannerSetpointResult::kRejectedEffectiveTime);
+        EXPECT_EQ(ingestPlannerSetpoint(*controller_, make_stage(t0 - 0.50, t0 + 0.010, 0.7)),
+                  PlannerSetpointResult::kRejectedEffectiveTime);
+        ASSERT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 2u);
+        EXPECT_EQ(controller_->mpcTrajectoryBuffer().pending().planning_time, Time(t0 + 0.20));
+        EXPECT_DOUBLE_EQ(controller_->mpcTrajectoryBuffer().pending().velocity_k.x(), 0.2);
+        EXPECT_EQ(controller_->mpcTrajectoryBuffer().latestPending().planning_time, Time(t0 + 0.40));
+        EXPECT_DOUBLE_EQ(controller_->mpcTrajectoryBuffer().latestPending().velocity_k.x(), 0.4);
+
+        // Genuine simulation clock rewind prunes stale future queue and opens the new epoch cleanly.
+        EXPECT_EQ(ingestPlannerSetpoint(*controller_, make_stage(t0 - 4.0, t0 - 4.0, 0.1)),
+                  PlannerSetpointResult::kCached);
+        ASSERT_EQ(controller_->mpcTrajectoryBuffer().pendingCount(), 1u);
+        EXPECT_EQ(controller_->mpcTrajectoryBuffer().pending().planning_time, Time(t0 - 4.0));
+        ASSERT_TRUE(promoteTrajectorySample(controller_->mpcTrajectoryBuffer(), Time(t0 - 4.0),
+                                            backend, Px4LocalLiftMode::ZeroOrderHold));
+        EXPECT_EQ(controller_->mpcTrajectoryBuffer().active().planning_time, Time(t0 - 4.0));
+        EXPECT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+    }
+}
+
+TEST_F(SmcCustom1RuntimeTest, ProductDefaultDropoutWatchdogAndPostExitDelayedCallbackSafety) {
+    // P1 #4: (a) Verify product default max_paired_pva_dropout_s = 0.50 s (1.10 s total at 5 Hz
+    // with 3-period braking grace), both with single active segment and with queued future segment.
+    for (bool queue_next : {false, true}) {
+        SCOPED_TRACE(queue_next);
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 100.0;
+        start(TrackingBackend::PVA_SMC, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        ASSERT_DOUBLE_EQ(cfg.safety.max_paired_pva_dropout_s, 0.50);
+        ASSERT_DOUBLE_EQ(cfg.safety.paired_pva_reference_grace_periods, 3.0);
+        cfg.planning_period = 0.200;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+
+        const double t0 = now_;
+        sensor_.paired_local_pv = SensorData::LocalPv{
+            Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+            t0, Time(t0).toNSec(), sensor_.local_pv_generation, 0.0};
+        PositionTargetIngress s0;
+        s0.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+        s0.velocity = Eigen::Vector3d(0.5, 0.0, 0.0);
+        s0.type_mask = kDefaultPvaLocalTypeMask;
+        s0.coordinate_frame = 1;
+        s0.header_stamp = s0.receipt_time = Time(t0);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, s0), PlannerSetpointResult::kCached);
+        if (queue_next) {
+            PositionTargetIngress s1 = s0;
+            s1.position = Eigen::Vector3d(0.1, 0.0, 1.0);
+            s1.header_stamp = Time(t0 + 0.200);
+            s1.receipt_time = Time(t0 + 0.002);
+            ASSERT_EQ(ingestPlannerSetpoint(*controller_, s1), PlannerSetpointResult::kCached);
+        }
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+
+        const double last_seg_start = queue_next ? (t0 + 0.200) : t0;
+        const double expected_exit_s = last_seg_start + 3.0 * 0.200 + 0.500;  // 1.100 s after last start
+        double t = now_;
+        while (t < expected_exit_s - 0.015) {
+            t += 0.010;
+            sensor_.paired_local_pv->rx_s = t;
+            at(t);
+            ASSERT_EQ(state(), state_type::Custom1) << "premature exit at t=" << t;
+        }
+        // Strictly past 1.10 s from last effective segment start -> escalates Custom1 -> Hover.
+        sensor_.paired_local_pv->rx_s = expected_exit_s + 0.005;
+        at(expected_exit_s + 0.005);
+        EXPECT_EQ(state(), state_type::Hover);
+    }
+
+    // P1 #4: (b) Delayed planner callbacks arriving AFTER Custom1State::onExit() while in Hover
+    // must be ignored in Hover and must NEVER bypass initial alignment/expiry gates on re-entry.
+    {
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 100.0;
+        start(TrackingBackend::PVA_SMC, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+
+        const double t0 = now_;
+        sensor_.paired_local_pv = SensorData::LocalPv{
+            Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+            t0, Time(t0).toNSec(), sensor_.local_pv_generation, 0.0};
+        PositionTargetIngress seg;
+        seg.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+        seg.velocity = Eigen::Vector3d(0.4, 0.0, 0.0);
+        seg.type_mask = kDefaultPvaLocalTypeMask;
+        seg.coordinate_frame = 1;
+        seg.header_stamp = seg.receipt_time = Time(t0);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, seg), PlannerSetpointResult::kCached);
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+
+        // Exit Custom1 -> Hover; buffer must be completely cleared.
+        request(event_type::HOVER_REQUESTED);
+        ASSERT_EQ(state(), state_type::Hover);
+        EXPECT_FALSE(controller_->mpcTrajectoryBuffer().active().is_valid);
+        EXPECT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+
+        // Post-exit misaligned callback arrives while in Hover (far away at x = 4.0 m).
+        PositionTargetIngress delayed_misaligned = seg;
+        delayed_misaligned.position = Eigen::Vector3d(4.0, 0.0, 1.0);
+        delayed_misaligned.header_stamp = Time(now_ + 0.05);
+        delayed_misaligned.receipt_time = Time(now_ + 0.005);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, delayed_misaligned),
+                  PlannerSetpointResult::kCached);
+        at(now_ + 0.02);
+        ASSERT_EQ(state(), state_type::Hover);
+
+        // Re-entering Custom1 must NOT jump to x=4.0 m: initial alignment gate holds safe hover.
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+        sensor_.paired_local_pv->rx_s = now_ + 0.06;
+        at(now_ + 0.06);
+        ASSERT_EQ(state(), state_type::Custom1);
+        EXPECT_EQ(controller_->getSetpoint().type_mask, kHoverPositionVelocityTypeMask);
+        EXPECT_NEAR(controller_->getSetpoint().x, 0.0, 1e-6);
+
+        // Exit again, inject a post-exit setpoint while in Hover, then let it expire before re-entering Custom1.
+        request(event_type::HOVER_REQUESTED);
+        ASSERT_EQ(state(), state_type::Hover);
+        PositionTargetIngress delayed_expiring = seg;
+        delayed_expiring.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+        delayed_expiring.header_stamp = delayed_expiring.receipt_time = Time(now_ + 0.005);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, delayed_expiring),
+                  PlannerSetpointResult::kCached);
+        // Wait 0.70 s (> 3 * 0.20 s grace) in Hover, then re-enter Custom1.
+        at(now_ + 0.70);
+        ASSERT_EQ(state(), state_type::Hover);
+        sensor_.paired_local_pv->rx_s = now_;
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+        at(now_ + 0.02);
+        EXPECT_EQ(controller_->getSetpoint().type_mask, kHoverPositionVelocityTypeMask);
+        EXPECT_DOUBLE_EQ(controller_->getSetpoint().vx, 0.0);
+    }
+}
+
+TEST_F(SmcCustom1RuntimeTest, DfbcUnchangedConfigPreservesAccelerationFilterState) {
+    // Q4(b): Calling handleSynchronousAttitudeRateMode() on every tick with unchanged config
+    // must NOT reset DfbcGeometricController's acceleration correction LPF when tau > 0.
+    start(TrackingBackend::DFBC, Px4LocalLiftMode::ZeroOrderHold);
+    ControllerConfig cfg = controller_->getConfig();
+    cfg.dfbc.reference_source = DfbcReferenceSource::PLANNER_SETPOINT;
+    cfg.dfbc.acceleration_correction_enabled = true;
+    cfg.dfbc.acceleration_correction_gain = Eigen::Vector3d(0.5, 0.5, 0.0);
+    cfg.dfbc.acceleration_correction_limit = Eigen::Vector3d(3.0, 3.0, 0.0);
+    cfg.dfbc.acceleration_correction_filter_tau = 0.05;  // alpha = dt/(tau+dt) = 0.01/0.06 = 1/6
+    cfg.nmpc.control_period = 0.010;
+    cfg.nmpc.hover_thrust_enabled = true;
+    cfg.planning_period = 0.200;
+    controller_->setConfig(cfg);
+    config_ = controller_->getConfig();
+    enterHover();
+
+    request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+    ASSERT_EQ(state(), state_type::Custom1);
+
+    // Feed aligned reference at x=0.4 m while drone stays at x=0.0 m with zero measured acceleration.
+    // Constant nominal accel error -> filtered correction must grow across ticks instead of resetting!
+    std::vector<double> pitch_rates;
+    for (int i = 0; i < 8; ++i) {
+        const double t = now_ + 0.010;
+        PositionTargetIngress in;
+        in.position = Eigen::Vector3d(0.4, 0.0, 1.0);
+        in.type_mask = kDefaultPvaLocalTypeMask;
+        in.coordinate_frame = 1;
+        in.header_stamp = in.receipt_time = Time(t);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, in), PlannerSetpointResult::kCached);
+        sensor_.ax = sensor_.ay = sensor_.az = 0.0;
+        sensor_.uav_state_estimate_stamp = t;
+        at(t);
+        ASSERT_EQ(state(), state_type::Custom1);
+        const auto out = publishedCommand(*controller_);
+        ASSERT_TRUE(out.attitude);
+        pitch_rates.push_back(out.attitude_cmd.body_rate_y);
+    }
+    ASSERT_EQ(pitch_rates.size(), 8u);
+    // If configure() reset the LPF every tick, pitch_rates[0] == pitch_rates[1] == ... == pitch_rates[7]!
+    EXPECT_GT(std::abs(pitch_rates[1]), std::abs(pitch_rates[0]) + 1e-4);
+    EXPECT_GT(std::abs(pitch_rates[5]), std::abs(pitch_rates[1]) + 1e-4);
+
+    // Real runtime config update must still take effect cleanly.
+    cfg.dfbc.acceleration_correction_enabled = false;
+    controller_->setConfig(cfg);
+    const double t_next = now_ + 0.010;
+    PositionTargetIngress in;
+    in.position = Eigen::Vector3d(0.4, 0.0, 1.0);
+    in.type_mask = kDefaultPvaLocalTypeMask;
+    in.coordinate_frame = 1;
+    in.header_stamp = in.receipt_time = Time(t_next);
+    ASSERT_EQ(ingestPlannerSetpoint(*controller_, in), PlannerSetpointResult::kCached);
+    sensor_.uav_state_estimate_stamp = t_next;
+    at(t_next);
+    const auto out_disabled = publishedCommand(*controller_);
+    ASSERT_TRUE(out_disabled.attitude);
+    EXPECT_LT(std::abs(out_disabled.attitude_cmd.body_rate_y), std::abs(pitch_rates[7]) - 1e-4);
+}
+
+TEST_F(SmcCustom1RuntimeTest,
+       ClockRewindResetsPublishScheduleAndPhysicalEffectiveBackendsSurviveBackwardSteps) {
+    // Subtest A: Simulation /clock rewind (100 -> 96 s) must reset Custom1State's publish
+    // schedule immediately so output resumes on the very first rewound tick and keeps exact
+    // 10 ms cadence (zero 4 s stall waiting to catch 100.010 s).
+    for (const auto backend : {TrackingBackend::DFBC, TrackingBackend::SMC,
+                               TrackingBackend::PVA_SMC, TrackingBackend::PX4_LOCAL}) {
+        SCOPED_TRACE(static_cast<int>(backend));
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 100.0;
+        start(backend, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        cfg.dfbc.reference_source = DfbcReferenceSource::PLANNER_SETPOINT;
+        cfg.dfbc.position_natural_frequency = Eigen::Vector3d(2.4, 2.4, 2.2);
+        cfg.dfbc.velocity_integral_gain = Eigen::Vector3d(2.0, 2.0, 0.5);
+        cfg.dfbc.velocity_integral_limit = Eigen::Vector3d(2.5, 2.5, 1.5);
+        cfg.nmpc.control_period = 0.010;
+        cfg.nmpc.hover_thrust_enabled = true;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+
+        const double t0 = now_;
+        const auto send_ref = [&](double stamp_s, double receipt_s, double vx) {
+            PositionTargetIngress in;
+            in.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+            in.velocity = Eigen::Vector3d(vx, 0.0, 0.0);
+            in.type_mask = kDefaultPvaLocalTypeMask;
+            in.coordinate_frame = 1;
+            in.header_stamp = Time(stamp_s);
+            in.receipt_time = Time(receipt_s);
+            return ingestPlannerSetpoint(*controller_, in);
+        };
+        const auto refresh_sim = [&](double t) {
+            sensor_.hover_thrust_estimate_stamp = t;
+            if (usesPairedPvaTracking(backend)) {
+                sensor_.paired_local_pv = SensorData::LocalPv{
+                    Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+                    t, Time(t).toNSec(), sensor_.local_pv_generation, 0.0};
+            }
+        };
+
+        refresh_sim(t0);
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+
+        // Publish normally at t0 + 0.01, +0.02, +0.05 so last_publish_ns_ is anchored at >100 s.
+        for (const double dt : {0.01, 0.02, 0.05}) {
+            const double t = t0 + dt;
+            refresh_sim(t);
+            ASSERT_EQ(send_ref(t, t, 0.5), PlannerSetpointResult::kCached);
+            at(t);
+            ASSERT_EQ(state(), state_type::Custom1);
+        }
+        const auto pre_out = publishedCommand(*controller_);
+        ASSERT_TRUE(backend == TrackingBackend::DFBC ? pre_out.attitude : pre_out.position);
+        if (backend == TrackingBackend::DFBC) {
+            EXPECT_GT(pre_out.attitude_cmd.body_rate_y, 0.1);
+        }
+
+        // Rewind sim clock backwards by -4.0 s (e.g., 100.xx -> 96.000 s).
+        // For DFBC, send an exact zero-error hover reference immediately after rewind to prove
+        // the prior epoch's accumulated velocity integral was cleared by resetState() (omega_cmd == 0).
+        const double t_rewind = t0 - 4.0;
+        refresh_sim(t_rewind);
+        const double rewind_vx = (backend == TrackingBackend::DFBC) ? 0.0 : 0.3;
+        ASSERT_EQ(send_ref(t_rewind, t_rewind, rewind_vx), PlannerSetpointResult::kCached);
+        at(t_rewind);
+        ASSERT_EQ(state(), state_type::Custom1);
+        const auto rewind_out = publishedCommand(*controller_);
+        ASSERT_TRUE(backend == TrackingBackend::DFBC ? rewind_out.attitude : rewind_out.position)
+            << "stalled after sim clock rewind";
+        if (backend == TrackingBackend::DFBC) {
+            EXPECT_NEAR(rewind_out.attitude_cmd.body_rate_x, 0.0, 1e-12);
+            EXPECT_NEAR(rewind_out.attitude_cmd.body_rate_y, 0.0, 1e-12);
+            EXPECT_NEAR(rewind_out.attitude_cmd.body_rate_z, 0.0, 1e-12);
+        }
+        if (backend == TrackingBackend::PVA_SMC || backend == TrackingBackend::PX4_LOCAL) {
+            EXPECT_DOUBLE_EQ(rewind_out.position_cmd.vx, 0.3);
+        }
+
+        // Next wake must be immediately at +10 ms (or +33.333 ms for PX4_LOCAL), NEVER stuck at 100 s!
+        const auto wake_ns = controller_->nextWakeNs();
+        ASSERT_TRUE(wake_ns);
+        const uint64_t expected_period_ns =
+            (backend == TrackingBackend::PX4_LOCAL) ? 33333333ULL : 10000000ULL;
+        EXPECT_LE(*wake_ns, Time(t_rewind).toNSec() + expected_period_ns + 1000ULL);
+
+        // Verify immediate 10 ms output cadence continues cleanly in the rewound epoch.
+        if (backend != TrackingBackend::PX4_LOCAL) {
+            for (int k = 1; k <= 5; ++k) {
+                const double tk = t_rewind + 0.010 * static_cast<double>(k);
+                refresh_sim(tk);
+                at(tk);
+                ASSERT_EQ(state(), state_type::Custom1);
+                const auto out = publishedCommand(*controller_);
+                ASSERT_TRUE(backend == TrackingBackend::DFBC ? out.attitude : out.position)
+                    << "missed 10 ms publish k=" << k << " after rewind";
+            }
+        }
+    }
+
+    // Subtest B: Physical DFBC, SMC, and PX4_LOCAL ZeroOrderHold must survive BOTH shared and
+    // receiver-only backward (-4.0 s) wall-clock steps seamlessly via steady-stage projection.
+    for (const auto backend :
+         {TrackingBackend::DFBC, TrackingBackend::SMC, TrackingBackend::PX4_LOCAL}) {
+        for (bool shared_step : {true, false}) {
+            SCOPED_TRACE(testing::Message()
+                         << "backend=" << static_cast<int>(backend)
+                         << " shared_step=" << shared_step);
+            sensor_ = SensorData{};
+            SetUp();
+            now_ = 1000.0;
+            start(backend, Px4LocalLiftMode::ZeroOrderHold);
+            ControllerConfig cfg = controller_->getConfig();
+            cfg.planning_period = 0.200;
+            cfg.dfbc.reference_source = DfbcReferenceSource::PLANNER_SETPOINT;
+            cfg.nmpc.control_period = 0.010;
+            cfg.nmpc.hover_thrust_enabled = true;
+            controller_->setConfig(cfg);
+            config_ = controller_->getConfig();
+            enterHover();
+
+            const double wall0 = now_;
+            const double mono0 = 50.0;
+            sensor_.current_monotonic_s = mono0;
+            sensor_.hover_thrust_estimate_stamp = wall0;
+            request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+            ASSERT_EQ(state(), state_type::Custom1);
+
+            const auto step_phys = [&](double dt, double wall_step, double header_step, double vx) {
+                const double wall = wall0 + dt + wall_step;
+                const double header = wall0 + dt + header_step;
+                const double mono = mono0 + dt;
+                sensor_.current_monotonic_s = mono;
+                sensor_.hover_thrust_estimate_stamp = wall;
+                PositionTargetIngress in;
+                in.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+                in.velocity = Eigen::Vector3d(vx, 0.0, 0.0);
+                in.type_mask = kDefaultPvaLocalTypeMask;
+                in.coordinate_frame = 1;
+                in.header_stamp = Time(header);
+                in.receipt_time = Time(wall);
+                in.steady_receipt_s = mono;
+                ASSERT_EQ(ingestPlannerSetpoint(*controller_, in), PlannerSetpointResult::kCached);
+                at(wall);
+                ASSERT_EQ(state(), state_type::Custom1);
+            };
+
+            step_phys(0.01, 0.0, 0.0, 0.4);
+            step_phys(0.05, 0.0, 0.0, 0.4);
+            const auto before_step = publishedCommand(*controller_);
+            ASSERT_TRUE(backend == TrackingBackend::DFBC ? before_step.attitude : before_step.position);
+
+            // Backward -4.0 s wall-clock step (either shared host+planner step or receiver-only step).
+            const double header_shift = shared_step ? -4.0 : 0.0;
+            step_phys(0.09, -4.0, header_shift, 0.6);
+            const auto after_step = publishedCommand(*controller_);
+            ASSERT_TRUE(backend == TrackingBackend::DFBC ? after_step.attitude : after_step.position);
+            if (backend == TrackingBackend::PX4_LOCAL) {
+                EXPECT_DOUBLE_EQ(after_step.position_cmd.vx, 0.6);
+            }
+            // Subsequent step continues cleanly on the steady clock.
+            step_phys(0.13, -4.0, header_shift, 0.7);
+            const auto after_step2 = publishedCommand(*controller_);
+            ASSERT_TRUE(backend == TrackingBackend::DFBC ? after_step2.attitude
+                                                         : after_step2.position);
+            if (backend == TrackingBackend::PX4_LOCAL) {
+                EXPECT_DOUBLE_EQ(after_step2.position_cmd.vx, 0.7);
+            }
+        }
+    }
+}
+
+TEST_F(SmcCustom1RuntimeTest,
+       PostExitFenceBlocksOldMissionDelayedCallbacksWhileAllowingPrestaging) {
+    // Verify pre-exit delayed callback fence across BOTH simulation and physical steady clock
+    // for PVA_SMC, DFBC, and PX4_LOCAL Legacy:
+    //  1. Pre-exit receipt delayed callback (aligned, even with future header) -> REJECTED;
+    //  2. Post-exit receipt with pre-exit header_stamp (aligned, inside window) -> REJECTED;
+    //  3. Legitimate post-exit prestaging while in Hover -> ACCEPTED & tracks cleanly on re-entry;
+    //  4. Sim clock rewind after onExit() lifts the old-epoch exit fence cleanly.
+    for (const auto backend :
+         {TrackingBackend::PVA_SMC, TrackingBackend::DFBC, TrackingBackend::PX4_LOCAL}) {
+        for (bool physical : {false, true}) {
+            SCOPED_TRACE(testing::Message()
+                         << "backend=" << static_cast<int>(backend)
+                         << " physical=" << physical);
+            sensor_ = SensorData{};
+            SetUp();
+            now_ = 200.0;
+            const auto lift_mode = (backend == TrackingBackend::PX4_LOCAL)
+                                       ? Px4LocalLiftMode::Legacy
+                                       : Px4LocalLiftMode::ZeroOrderHold;
+            start(backend, lift_mode);
+            ControllerConfig cfg = controller_->getConfig();
+            cfg.planning_period = 0.200;
+            cfg.dfbc.reference_source = DfbcReferenceSource::PLANNER_SETPOINT;
+            cfg.nmpc.control_period = 0.010;
+            cfg.nmpc.hover_thrust_enabled = true;
+            controller_->setConfig(cfg);
+            config_ = controller_->getConfig();
+            enterHover();
+
+            const double t0 = now_;
+            const double mono_offset = 150.0;
+            const auto sync_sensors = [&](double t) {
+                sensor_.hover_thrust_estimate_stamp = t;
+                if (physical) {
+                    sensor_.current_monotonic_s = t - mono_offset;
+                }
+                if (usesPairedPvaTracking(backend)) {
+                    sensor_.paired_local_pv = SensorData::LocalPv{
+                        Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+                        t, Time(t).toNSec(), sensor_.local_pv_generation,
+                        physical ? (t - mono_offset) : 0.0};
+                }
+            };
+            const auto make_aligned = [&](double header_s, double receipt_s, double vx) {
+                PositionTargetIngress in;
+                in.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+                in.velocity = Eigen::Vector3d(vx, 0.0, 0.0);
+                in.type_mask = kDefaultPvaLocalTypeMask;
+                in.coordinate_frame = 1;
+                in.header_stamp = Time(header_s);
+                in.receipt_time = Time(receipt_s);
+                if (physical) {
+                    in.steady_receipt_s = receipt_s - mono_offset;
+                }
+                return in;
+            };
+
+            sync_sensors(t0);
+            if (backend != TrackingBackend::DFBC) {
+                ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_aligned(t0, t0, 0.4)),
+                          PlannerSetpointResult::kCached);
+            }
+            request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+            ASSERT_EQ(state(), state_type::Custom1);
+            sync_sensors(now_ + 0.02);
+            if (backend == TrackingBackend::DFBC) {
+                ASSERT_EQ(ingestPlannerSetpoint(*controller_,
+                                                make_aligned(now_ + 0.02, now_ + 0.02, 0.4)),
+                          PlannerSetpointResult::kCached);
+            }
+            at(now_ + 0.02);
+            ASSERT_EQ(state(), state_type::Custom1);
+
+            // Exit Custom1 -> Hover; records the exit fence at t_exit.
+            sync_sensors(now_ + 0.02);
+            ASSERT_TRUE(controller_->postCommand(FlightCommand::Hover, now_ + 0.02));
+            at(now_ + 0.02);
+            ASSERT_EQ(state(), state_type::Hover);
+            const double t_exit = now_;
+            ASSERT_FALSE(controller_->mpcTrajectoryBuffer().active().is_valid);
+            ASSERT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+
+            // 1. Old-mission delayed callback received BEFORE exit (aligned pose, future stamp!)
+            //    must be REJECTED and cannot repopulate the buffer.
+            EXPECT_EQ(ingestPlannerSetpoint(
+                          *controller_, make_aligned(t_exit + 0.050, t_exit - 0.002, 0.9)),
+                      PlannerSetpointResult::kRejectedEffectiveTime);
+            EXPECT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+
+            // 2. Old-mission delayed callback arriving slightly AFTER exit with a pre-exit
+            //    header_stamp (aligned pose, still inside 200 ms window) must be REJECTED for
+            //    effective-time backends.
+            if (usesStageEffectiveTime(backend, lift_mode)) {
+                EXPECT_EQ(ingestPlannerSetpoint(
+                              *controller_, make_aligned(t_exit - 0.010, t_exit + 0.005, 0.8)),
+                          PlannerSetpointResult::kRejectedEffectiveTime);
+                EXPECT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+            }
+
+            // Re-entering Custom1 right now (with no legitimate post-exit setpoint) must hold
+            // safe zero-velocity hover (zero motion commanded from blocked callbacks).
+            sync_sensors(t_exit + 0.010);
+            ASSERT_TRUE(controller_->postCommand(FlightCommand::Track, t_exit + 0.010));
+            at(t_exit + 0.010);
+            ASSERT_EQ(state(), state_type::Custom1);
+            sync_sensors(t_exit + 0.055);
+            at(t_exit + 0.055);
+            ASSERT_EQ(state(), state_type::Custom1);
+            EXPECT_EQ(controller_->getSetpoint().type_mask, kHoverPositionVelocityTypeMask);
+            EXPECT_DOUBLE_EQ(controller_->getSetpoint().vx, 0.0);
+
+            // Exit to Hover again at t_exit2 and verify legitimate post-exit prestaging works!
+            sync_sensors(t_exit + 0.070);
+            ASSERT_TRUE(controller_->postCommand(FlightCommand::Hover, t_exit + 0.070));
+            at(t_exit + 0.070);
+            ASSERT_EQ(state(), state_type::Hover);
+            const double t_exit2 = now_;
+
+            if (backend != TrackingBackend::DFBC) {
+                // Prestage a brand-new Mission 2 setpoint strictly after t_exit2 while in Hover.
+                const double t_pre = t_exit2 + 0.010;
+                const double t_eff = (lift_mode == Px4LocalLiftMode::Legacy) ? t_pre : (t_exit2 + 0.050);
+                ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_aligned(t_eff, t_pre, 0.6)),
+                          PlannerSetpointResult::kCached);
+                EXPECT_TRUE(controller_->mpcTrajectoryBuffer().hasPending());
+                sync_sensors(t_pre + 0.010);
+                at(t_pre + 0.010);
+                ASSERT_EQ(state(), state_type::Hover);
+
+                // Re-enter Custom1 and confirm Mission 2 tracks smoothly!
+                sync_sensors(t_exit2 + 0.060);
+                ASSERT_TRUE(controller_->postCommand(FlightCommand::Track, t_exit2 + 0.060));
+                at(t_exit2 + 0.060);
+                ASSERT_EQ(state(), state_type::Custom1);
+                sync_sensors(t_exit2 + 0.095);
+                at(t_exit2 + 0.095);
+                ASSERT_EQ(state(), state_type::Custom1);
+                const auto out = publishedCommand(*controller_);
+                ASSERT_TRUE(out.position);
+                EXPECT_EQ(out.position_cmd.type_mask, kDefaultPvaLocalTypeMask);
+                EXPECT_DOUBLE_EQ(out.position_cmd.vx, 0.6);
+            } else {
+                // Streaming DFBC clears buffer on onEnter(), then accepts fresh post-exit refs.
+                sync_sensors(t_exit2 + 0.020);
+                ASSERT_TRUE(controller_->postCommand(FlightCommand::Track, t_exit2 + 0.020));
+                at(t_exit2 + 0.020);
+                ASSERT_EQ(state(), state_type::Custom1);
+                const double t_new = t_exit2 + 0.030;
+                sync_sensors(t_new);
+                ASSERT_EQ(ingestPlannerSetpoint(*controller_, make_aligned(t_new, t_new, 0.6)),
+                          PlannerSetpointResult::kCached);
+                at(t_new);
+                ASSERT_TRUE(publishedCommand(*controller_).attitude);
+            }
+
+            // 4. Simulation /clock rewind after onExit() lifts the old-epoch fence cleanly.
+            if (!physical) {
+                sync_sensors(now_ + 0.020);
+                ASSERT_TRUE(controller_->postCommand(FlightCommand::Hover, now_ + 0.020));
+                at(now_ + 0.020);
+                ASSERT_EQ(state(), state_type::Hover);
+                const double t_rewound = now_ - 10.0;
+                EXPECT_EQ(ingestPlannerSetpoint(
+                              *controller_, make_aligned(t_rewound, t_rewound, 0.2)),
+                          PlannerSetpointResult::kCached);
+            }
+        }
+    }
+
+    // 5. Combined physical exit -> re-entry -> receiver-only forward (+4.0 s) wall step:
+    //    after exiting Custom1 at (wall=100, steady=50) and re-entering with (100.1 / 50.1),
+    //    a receiver-only +4.0 s wall jump at (receipt=104.3, steady=50.3, header=100.3) has
+    //    raw steady estimate 46.3 <= 50.0, which MUST be projected to 50.3 BEFORE the exit
+    //    stage fence runs so continuous tracking survives the forward wall step.
+    for (const auto backend : {TrackingBackend::PVA_SMC, TrackingBackend::DFBC,
+                               TrackingBackend::SMC, TrackingBackend::PX4_LOCAL}) {
+        SCOPED_TRACE(static_cast<int>(backend));
+        sensor_ = SensorData{};
+        SetUp();
+        now_ = 100.0;
+        start(backend, Px4LocalLiftMode::ZeroOrderHold);
+        ControllerConfig cfg = controller_->getConfig();
+        cfg.planning_period = 0.200;
+        cfg.dfbc.reference_source = DfbcReferenceSource::PLANNER_SETPOINT;
+        cfg.nmpc.control_period = 0.010;
+        cfg.nmpc.hover_thrust_enabled = true;
+        controller_->setConfig(cfg);
+        config_ = controller_->getConfig();
+        enterHover();
+
+        const double wall_exit_base = now_;
+        const double mono_exit_base = 50.0;
+        const auto sync_phys = [&](double wall_s, double mono_s) {
+            sensor_.current_monotonic_s = mono_s;
+            sensor_.hover_thrust_estimate_stamp = wall_s;
+            if (usesPairedPvaTracking(backend)) {
+                sensor_.paired_local_pv = SensorData::LocalPv{
+                    Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+                    wall_s, Time(wall_s).toNSec(), sensor_.local_pv_generation, mono_s};
+            }
+        };
+        const auto make_phys = [&](double header_s, double receipt_s, double steady_s, double vx) {
+            PositionTargetIngress in;
+            in.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+            in.velocity = Eigen::Vector3d(vx, 0.0, 0.0);
+            in.type_mask = kDefaultPvaLocalTypeMask;
+            in.coordinate_frame = 1;
+            in.header_stamp = Time(header_s);
+            in.receipt_time = Time(receipt_s);
+            in.steady_receipt_s = steady_s;
+            return in;
+        };
+
+        // Enter Custom1 then exit at (wall_exit_base, mono_exit_base) to arm exit fence.
+        sync_phys(wall_exit_base, mono_exit_base);
+        request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+        ASSERT_EQ(state(), state_type::Custom1);
+        const double t_exit_wall = now_ + 0.02;
+        const double t_exit_mono = mono_exit_base + 0.02;
+        sync_phys(t_exit_wall, t_exit_mono);
+        ASSERT_TRUE(controller_->postCommand(FlightCommand::Hover, t_exit_wall));
+        at(t_exit_wall);
+        ASSERT_EQ(state(), state_type::Hover);
+
+        // Re-enter Custom1 and establish Mission 2 at +0.10 s (wall = exit+0.10, steady = exit+0.10).
+        const double t_re_wall = t_exit_wall + 0.10;
+        const double t_re_mono = t_exit_mono + 0.10;
+        sync_phys(t_re_wall, t_re_mono);
+        ASSERT_TRUE(controller_->postCommand(FlightCommand::Track, t_re_wall));
+        at(t_re_wall);
+        ASSERT_EQ(state(), state_type::Custom1);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_,
+                                        make_phys(t_re_wall, t_re_wall, t_re_mono, 0.4)),
+                  PlannerSetpointResult::kCached);
+        at(t_re_wall);
+        ASSERT_EQ(state(), state_type::Custom1);
+
+        // Receiver-only +4.0 s forward wall step: receipt = exit+0.30+4.0, steady = exit+0.30,
+        // sender header = exit+0.30 -> raw steady = exit+0.30 - 4.0 < exit_mono, projected = exit+0.30!
+        const double t_step_header = t_exit_wall + 0.30;
+        const double t_step_receipt = t_step_header + 4.0;
+        const double t_step_mono = t_exit_mono + 0.30;
+        sync_phys(t_step_receipt, t_step_mono);
+        ASSERT_EQ(ingestPlannerSetpoint(
+                      *controller_, make_phys(t_step_header, t_step_receipt, t_step_mono, 0.7)),
+                  PlannerSetpointResult::kCached);
+        at(t_step_receipt);
+        ASSERT_EQ(state(), state_type::Custom1);
+        const auto out = publishedCommand(*controller_);
+        ASSERT_TRUE(backend == TrackingBackend::DFBC ? out.attitude : out.position);
+        if (backend == TrackingBackend::PVA_SMC || backend == TrackingBackend::PX4_LOCAL) {
+            EXPECT_DOUBLE_EQ(out.position_cmd.vx, 0.7);
+        }
+    }
+}
+
+TEST_F(SmcCustom1RuntimeTest, DfbcOptionAIntegralConfigLifecycleAndFallbackReset) {
+    // 1. readControllerConfig parses valid velocity_integral_gain/limit and rejects invalid values.
+    {
+        std::map<std::string, ControllerParameterValue> kv;
+        kv["world_boundary_json"] = std::string("null");
+        kv["tracking_backend"] = std::string("dfbc");
+        kv["dfbc/position_natural_frequency"] = std::vector<double>{2.4, 2.4, 2.2};
+        kv["dfbc/velocity_integral_gain"] = std::vector<double>{2.0, 2.0, 0.5};
+        kv["dfbc/velocity_integral_limit"] = std::vector<double>{2.5, 2.5, 1.5};
+        ControllerParameters params(
+            [&](const std::string& key, ControllerParameterValue& out) {
+                auto it = kv.find(key);
+                if (it == kv.end() || it->second.index() != out.index()) return false;
+                out = it->second;
+                return true;
+            },
+            [](bool, const std::string&) {});
+        const ControllerConfig parsed = readControllerConfig(params);
+        EXPECT_TRUE(parsed.dfbc.position_natural_frequency.isApprox(Eigen::Vector3d(2.4, 2.4, 2.2)));
+        EXPECT_TRUE(parsed.dfbc.velocity_integral_gain.isApprox(Eigen::Vector3d(2.0, 2.0, 0.5)));
+        EXPECT_TRUE(parsed.dfbc.velocity_integral_limit.isApprox(Eigen::Vector3d(2.5, 2.5, 1.5)));
+
+        kv["dfbc/velocity_integral_gain"] = std::vector<double>{-1.0, 2.0, 0.5};
+        kv["dfbc/velocity_integral_limit"] =
+            std::vector<double>{std::numeric_limits<double>::quiet_NaN(), 2.5, 1.5};
+        const ControllerConfig fallback = readControllerConfig(params);
+        EXPECT_TRUE(fallback.dfbc.velocity_integral_gain.isZero(0.0));
+        EXPECT_TRUE(fallback.dfbc.velocity_integral_limit.isZero(0.0));
+    }
+
+    // 2. End-to-end streaming DFBC with Option A: integral accumulates across unchanged-config
+    //    ticks, resets cleanly on stale-stream fallback hold, and resets cleanly on onExit().
+    start(TrackingBackend::DFBC, Px4LocalLiftMode::ZeroOrderHold);
+    ControllerConfig cfg = controller_->getConfig();
+    cfg.dfbc.reference_source = DfbcReferenceSource::PLANNER_SETPOINT;
+    cfg.dfbc.position_natural_frequency = Eigen::Vector3d(2.4, 2.4, 2.2);
+    cfg.dfbc.position_damping_ratio = Eigen::Vector3d(0.9, 0.9, 1.0);
+    cfg.dfbc.velocity_integral_gain = Eigen::Vector3d(2.0, 2.0, 0.5);
+    cfg.dfbc.velocity_integral_limit = Eigen::Vector3d(2.5, 2.5, 1.5);
+    cfg.dfbc.acceleration_correction_enabled = false;
+    cfg.safety.acc_saturation_xy = 6.0;
+    cfg.safety.acc_saturation_z = 4.5;
+    cfg.nmpc.control_period = 0.010;
+    cfg.nmpc.hover_thrust_enabled = true;
+    cfg.planning_period = 0.200;
+    controller_->setConfig(cfg);
+    config_ = controller_->getConfig();
+    enterHover();
+
+    request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+    ASSERT_EQ(state(), state_type::Custom1);
+
+    auto feed_and_tick = [&](double t, double ref_x, PublishedCommand& out) {
+        PositionTargetIngress in;
+        in.position = Eigen::Vector3d(ref_x, 0.0, 1.0);
+        in.type_mask = kDefaultPvaLocalTypeMask;
+        in.coordinate_frame = 1;
+        in.header_stamp = in.receipt_time = Time(t);
+        ASSERT_EQ(ingestPlannerSetpoint(*controller_, in), PlannerSetpointResult::kCached);
+        sensor_.uav_state_estimate_stamp = t;
+        sensor_.hover_thrust_estimate_stamp = t;
+        at(t);
+        ASSERT_EQ(state(), state_type::Custom1);
+        out = publishedCommand(*controller_);
+    };
+
+    std::vector<double> pitch_rates;
+    for (int i = 0; i < 6; ++i) {
+        PublishedCommand out;
+        feed_and_tick(now_ + 0.010, 0.3, out);
+        ASSERT_TRUE(out.attitude);
+        pitch_rates.push_back(out.attitude_cmd.body_rate_y);
+    }
+    // Integral accumulates across unchanged-config ticks.
+    EXPECT_GT(pitch_rates[1], pitch_rates[0] + 1e-3);
+    EXPECT_GT(pitch_rates[5], pitch_rates[1] + 5e-3);
+
+    // Let planner stream go stale (> planning_period = 0.200 s) -> fallback hold resets DFBC state!
+    const double t_stale = now_ + 0.250;
+    sensor_.uav_state_estimate_stamp = t_stale;
+    sensor_.hover_thrust_estimate_stamp = t_stale;
+    at(t_stale);
+    ASSERT_EQ(state(), state_type::Custom1);
+    const auto hold_out = publishedCommand(*controller_);
+    ASSERT_TRUE(hold_out.position);
+    EXPECT_FALSE(hold_out.attitude);
+
+    // Resume fresh stream at x=0.3 -> first attitude-rate output MUST match fresh tick-0 (zero integral)!
+    PublishedCommand resumed;
+    feed_and_tick(now_ + 0.010, 0.3, resumed);
+    ASSERT_TRUE(resumed.attitude);
+    EXPECT_NEAR(resumed.attitude_cmd.body_rate_y, pitch_rates[0], 1e-9);
+
+    // Accumulate again, exit Custom1 -> Hover -> re-enter Custom1 -> must also restart at zero integral!
+    PublishedCommand resumed2;
+    feed_and_tick(now_ + 0.010, 0.3, resumed2);
+    ASSERT_TRUE(resumed2.attitude);
+    EXPECT_GT(resumed2.attitude_cmd.body_rate_y, pitch_rates[0] + 1e-3);
+
+    ASSERT_TRUE(controller_->postCommand(FlightCommand::Hover, now_ + 0.010));
+    at(now_ + 0.010);
+    ASSERT_EQ(state(), state_type::Hover);
+    ASSERT_TRUE(controller_->postCommand(FlightCommand::Track, now_ + 0.020));
+    at(now_ + 0.020);
+    ASSERT_EQ(state(), state_type::Custom1);
+
+    PublishedCommand reentered;
+    feed_and_tick(now_ + 0.010, 0.3, reentered);
+    ASSERT_TRUE(reentered.attitude);
+    EXPECT_NEAR(reentered.attitude_cmd.body_rate_y, pitch_rates[0], 1e-9);
+}
+
+TEST_F(SmcCustom1RuntimeTest,
+       BackwardWallStepAcrossExitRejectsOldPacketAndPreservesPrestaging) {
+    // Physical hardware clock-step guard (#1981) across all 5 effective-time backends
+    // (PVA_SMC, PVA_PD, DFBC, SMC, PX4_LOCAL ZeroOrderHold):
+    //   1. Exit Custom1 at (wall, steady), then both clocks step backward -4.0 s.
+    //      A delayed pre-exit packet (H = exit - 10 ms) AND a pre-exit future-staged
+    //      packet (H = exit + 190 ms) arriving before any new-epoch stage MUST be
+    //      rejected instead of occupying the 5 s staging window and rejecting 20 fresh
+    //      5 Hz stages.
+    //   2. Re-enter Custom1 and feed 20 fresh 5 Hz stages (including t_{k+1} staged
+    //      +200 ms ahead with +10 ms Chrony skew, plus interleaved delayed pre-exit
+    //      packets H = exit - 5 ms and H = exit + 190 ms): interleaved pre-exit
+    //      packets MUST be rejected while ALL 20 fresh stages are accepted and tracked.
+    //   3. Ordinary 3.5 s prestaging with NO backward step (exact 0 s and -5 ms normal
+    //      Chrony slew) MUST remain accepted and activate cleanly on schedule.
+    //   4. Post-backward-step 3.5 s prestaging recovers cleanly once outside the
+    //      pre-exit ambiguity window (after overlap clears on -4 s step, immediately
+    //      on -100 s step, and 1 h later on -3600 s step).
+    //   5. Receiver-only -4.0 s backward step during an established Mission 2 stream
+    //      MUST continue accepting both present-time and +3.5 s staged sender packets.
+    const std::array<TrackingBackend, 5> backends = {
+        TrackingBackend::PVA_SMC, TrackingBackend::PVA_PD, TrackingBackend::DFBC,
+        TrackingBackend::SMC, TrackingBackend::PX4_LOCAL};
+
+    for (const auto backend : backends) {
+        // Test both small wall time (100 s) and real Unix epoch (1.797e9 s) on PVA_SMC
+        // to prove exact nanosecond subtraction has zero double ULP drift.
+        const std::vector<double> wall_bases =
+            (backend == TrackingBackend::PVA_SMC)
+                ? std::vector<double>{100.0, 1797000100.0}
+                : std::vector<double>{100.0};
+        for (const double wall_base : wall_bases) {
+            SCOPED_TRACE(testing::Message()
+                         << "backend=" << static_cast<int>(backend)
+                         << " wall_base=" << wall_base);
+            sensor_ = SensorData{};
+            SetUp();
+            now_ = wall_base;
+            start(backend, Px4LocalLiftMode::ZeroOrderHold);
+            ControllerConfig cfg = controller_->getConfig();
+            cfg.planning_period = 0.200;
+            cfg.dfbc.reference_source = DfbcReferenceSource::PLANNER_SETPOINT;
+            cfg.nmpc.control_period = 0.010;
+            cfg.nmpc.hover_thrust_enabled = true;
+            controller_->setConfig(cfg);
+            config_ = controller_->getConfig();
+            enterHover();
+
+            const auto sync_phys = [&](double wall_s, double mono_s) {
+                sensor_.current_monotonic_s = mono_s;
+                sensor_.hover_thrust_estimate_stamp = wall_s;
+                sensor_.uav_state_estimate_stamp = wall_s;
+                if (usesPairedPvaTracking(backend)) {
+                    sensor_.paired_local_pv = SensorData::LocalPv{
+                        Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero(),
+                        wall_s, Time(wall_s).toNSec(), sensor_.local_pv_generation, mono_s};
+                }
+            };
+            const auto make_phys = [&](double header_s, double receipt_s, double steady_s,
+                                       double vx) {
+                PositionTargetIngress in;
+                in.position = Eigen::Vector3d(0.0, 0.0, 1.0);
+                in.velocity = Eigen::Vector3d(vx, 0.0, 0.0);
+                in.type_mask = kDefaultPvaLocalTypeMask;
+                in.coordinate_frame = 1;
+                in.header_stamp = Time(header_s);
+                in.receipt_time = Time(receipt_s);
+                in.steady_receipt_s = steady_s;
+                return in;
+            };
+
+            // Arm Custom1 exit fence at (t_exit_wall, t_exit_mono = 50.0).
+            const double t_enter_wall = now_;
+            const double t_enter_mono = 49.98;
+            sync_phys(t_enter_wall, t_enter_mono);
+            request(event_type::TRAJECTORY_TRACKING_REQUESTED);
+            ASSERT_EQ(state(), state_type::Custom1);
+
+            const double t_exit_wall = now_ + 0.02;
+            const double t_exit_mono = 50.0;
+            sync_phys(t_exit_wall, t_exit_mono);
+            ASSERT_TRUE(controller_->postCommand(FlightCommand::Hover, t_exit_wall));
+            at(t_exit_wall);
+            ASSERT_EQ(state(), state_type::Hover);
+            ASSERT_FALSE(controller_->mpcTrajectoryBuffer().active().is_valid);
+            ASSERT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+
+            // 1. Both clocks step backward -4.0 s: (exit_wall - 4.0 + 0.005, 50.005).
+            //    Delayed pre-exit packet (exit_wall - 0.010, vx = 0.9) and pre-exit
+            //    future-staged k+1 packet (exit_wall + 0.190, vx = 0.85) MUST be rejected.
+            const double stepped_wall_0 = t_exit_wall - 4.0 + 0.005;
+            const double stepped_mono_0 = t_exit_mono + 0.005;
+            sync_phys(stepped_wall_0, stepped_mono_0);
+            EXPECT_EQ(ingestPlannerSetpoint(
+                          *controller_,
+                          make_phys(t_exit_wall - 0.010, stepped_wall_0, stepped_mono_0, 0.9)),
+                      PlannerSetpointResult::kRejectedEffectiveTime);
+            EXPECT_FALSE(controller_->mpcTrajectoryBuffer().active().is_valid);
+            EXPECT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+
+            EXPECT_EQ(ingestPlannerSetpoint(
+                          *controller_,
+                          make_phys(t_exit_wall + 0.190, stepped_wall_0, stepped_mono_0, 0.85)),
+                      PlannerSetpointResult::kRejectedEffectiveTime);
+            EXPECT_FALSE(controller_->mpcTrajectoryBuffer().active().is_valid);
+            EXPECT_FALSE(controller_->mpcTrajectoryBuffer().hasPending());
+
+            // 2. Re-enter Custom1 on the stepped clock and feed 20 fresh 5 Hz stages
+            //    (period k + next period k+1 with +10 ms Chrony skew on stage 0), plus
+            //    interleaved delayed pre-exit packets after stage 0 is active.
+            const double t_reenter_wall = t_exit_wall - 4.0 + 0.008;
+            const double t_reenter_mono = t_exit_mono + 0.008;
+            sync_phys(t_reenter_wall, t_reenter_mono);
+            ASSERT_TRUE(controller_->postCommand(FlightCommand::Track, t_reenter_wall));
+            at(t_reenter_wall);
+            ASSERT_EQ(state(), state_type::Custom1);
+
+            const double fresh_wall_base = t_exit_wall - 4.0 + 0.010;
+            const double fresh_mono_base = t_exit_mono + 0.010;
+            for (int k = 0; k < 20; ++k) {
+                const double t_wall = fresh_wall_base + k * 0.200;
+                const double t_mono = fresh_mono_base + k * 0.200;
+                const double fresh_vx = 0.25 + 0.01 * k;
+                sync_phys(t_wall, t_mono);
+                ASSERT_EQ(ingestPlannerSetpoint(
+                              *controller_, make_phys(t_wall, t_wall, t_mono, fresh_vx)),
+                          PlannerSetpointResult::kCached)
+                    << "fresh stage k=" << k;
+                // Advance tick 2 ms past stage boundary so double quantization at 1.797e9 s
+                // (~238 ns ULP) does not tick ahead of the stage activation timestamp.
+                sync_phys(t_wall + 0.002, t_mono + 0.002);
+                at(t_wall + 0.002);
+                ASSERT_EQ(state(), state_type::Custom1);
+                const auto out = publishedCommand(*controller_);
+                ASSERT_TRUE(backend == TrackingBackend::DFBC ? out.attitude : out.position)
+                    << "fresh stage k=" << k;
+                if (backend == TrackingBackend::PVA_SMC ||
+                    backend == TrackingBackend::PVA_PD ||
+                    backend == TrackingBackend::PX4_LOCAL) {
+                    EXPECT_DOUBLE_EQ(out.position_cmd.vx, fresh_vx);
+                }
+                if (k == 0) {
+                    // Interleaved delayed pre-exit packets arriving AFTER stage 0 established
+                    // the new stepped epoch MUST still be rejected.
+                    EXPECT_EQ(ingestPlannerSetpoint(
+                                  *controller_,
+                                  make_phys(t_exit_wall - 0.005, t_wall + 0.005,
+                                            t_mono + 0.005, 0.9)),
+                              PlannerSetpointResult::kRejectedEffectiveTime);
+                    EXPECT_EQ(ingestPlannerSetpoint(
+                                  *controller_,
+                                  make_phys(t_exit_wall + 0.190, t_wall + 0.006,
+                                            t_mono + 0.006, 0.85)),
+                              PlannerSetpointResult::kRejectedEffectiveTime);
+                    // Fresh t_{k+1} staged +0.200 s ahead with +10 ms sender Chrony skew
+                    // (lead = +0.210 s <= 0.250 s) MUST be accepted cleanly.
+                    if (backend != TrackingBackend::DFBC) {
+                        const double t_next_stage = fresh_wall_base + 0.200;
+                        // Receipt 10 ms early (skew) -> raw lead = 0.200 + 0.010 = 0.210 s.
+                        EXPECT_EQ(ingestPlannerSetpoint(
+                                      *controller_,
+                                      make_phys(t_next_stage, t_wall - 0.010, t_mono + 0.008,
+                                                0.26)),
+                                  PlannerSetpointResult::kCached);
+                        // Promote k=1 cleanly on the next period tick (+2 ms past boundary).
+                        const double t1_wall = fresh_wall_base + 0.200 + 0.002;
+                        const double t1_mono = fresh_mono_base + 0.200 + 0.002;
+                        sync_phys(t1_wall, t1_mono);
+                        at(t1_wall);
+                        ASSERT_EQ(state(), state_type::Custom1);
+                        const auto out1 = publishedCommand(*controller_);
+                        ASSERT_TRUE(out1.position);
+                        if (backend == TrackingBackend::PVA_SMC ||
+                            backend == TrackingBackend::PVA_PD ||
+                            backend == TrackingBackend::PX4_LOCAL) {
+                            EXPECT_DOUBLE_EQ(out1.position_cmd.vx, 0.26);
+                        }
+                        ++k;
+                    }
+                }
+            }
+
+            // 3. Ordinary 3.5 s prestaging preserved when NO backward step occurred
+            //    (exact 0.0 s offset and -5 ms normal Chrony slew).
+            const double t_exit2_wall = fresh_wall_base + 20 * 0.200;
+            const double t_exit2_mono = fresh_mono_base + 20 * 0.200;
+            sync_phys(t_exit2_wall, t_exit2_mono);
+            ASSERT_TRUE(controller_->postCommand(FlightCommand::Hover, t_exit2_wall));
+            at(t_exit2_wall);
+            ASSERT_EQ(state(), state_type::Hover);
+
+            if (backend != TrackingBackend::DFBC) {
+                // Exact 0.0 s offset + 3.5 s prestaging.
+                const double t_pre_wall = t_exit2_wall + 0.050;
+                const double t_pre_mono = t_exit2_mono + 0.050;
+                const double t_start_wall = t_pre_wall + 3.500;
+                sync_phys(t_pre_wall, t_pre_mono);
+                ASSERT_EQ(ingestPlannerSetpoint(
+                              *controller_,
+                              make_phys(t_start_wall, t_pre_wall, t_pre_mono, 0.55)),
+                          PlannerSetpointResult::kCached);
+                EXPECT_TRUE(controller_->mpcTrajectoryBuffer().hasPending());
+
+                // -5 ms normal Chrony slew + renewal 3.5 s prestaging.
+                const double t_pre2_wall = t_pre_wall + 0.195;  // -5 ms wall slew over 200 ms
+                const double t_pre2_mono = t_pre_mono + 0.200;
+                const double t_start2_wall = t_start_wall + 0.200;
+                sync_phys(t_pre2_wall, t_pre2_mono);
+                ASSERT_EQ(ingestPlannerSetpoint(
+                              *controller_,
+                              make_phys(t_start2_wall, t_pre2_wall, t_pre2_mono, 0.57)),
+                          PlannerSetpointResult::kCached);
+
+                // Enter Custom1 then tick past scheduled start time to verify clean activation.
+                const double t_track_wall = t_start_wall + 0.005;
+                const double t_track_mono = t_pre_mono + 3.505;
+                sync_phys(t_track_wall, t_track_mono);
+                ASSERT_TRUE(controller_->postCommand(FlightCommand::Track, t_track_wall));
+                at(t_track_wall);
+                ASSERT_EQ(state(), state_type::Custom1);
+                const double t_act_wall = t_track_wall + 0.020;
+                const double t_act_mono = t_track_mono + 0.020;
+                sync_phys(t_act_wall, t_act_mono);
+                at(t_act_wall);
+                ASSERT_EQ(state(), state_type::Custom1);
+                const auto out_pre = publishedCommand(*controller_);
+                ASSERT_TRUE(out_pre.position);
+                if (backend == TrackingBackend::PVA_SMC ||
+                    backend == TrackingBackend::PVA_PD ||
+                    backend == TrackingBackend::PX4_LOCAL) {
+                    EXPECT_DOUBLE_EQ(out_pre.position_cmd.vx, 0.55);
+                }
+
+                // 4. Post-backward-step 3.5 s prestaging recovery checks:
+                //    (a) After -4.0 s step, once wall advances past exit + 5 s (H = exit + 5.5 s).
+                const double t_exit3_wall = t_act_wall + 0.100;
+                const double t_exit3_mono = t_act_mono + 0.100;
+                sync_phys(t_exit3_wall, t_exit3_mono);
+                ASSERT_TRUE(controller_->postCommand(FlightCommand::Hover, t_exit3_wall));
+                at(t_exit3_wall);
+                ASSERT_EQ(state(), state_type::Hover);
+
+                // -4.0 s step, 6.0 s elapsed in Hover -> wall = exit3 + 2.0, H = exit3 + 5.5 > exit3 + 5.0
+                EXPECT_EQ(ingestPlannerSetpoint(
+                              *controller_,
+                              make_phys(t_exit3_wall + 5.5, t_exit3_wall + 2.0,
+                                        t_exit3_mono + 6.0, 0.42)),
+                          PlannerSetpointResult::kCached);
+
+                //    (b) Large -100.0 s backward step: immediate 3.5 s prestaging at
+                //        exit3 - 100 + 0.05 -> H = exit3 - 96.45 (outside [-5, +5] band) succeeds!
+                controller_->mpcTrajectoryBuffer().clear();
+                EXPECT_EQ(ingestPlannerSetpoint(
+                              *controller_,
+                              make_phys(t_exit3_wall - 100.0 + 3.55,
+                                        t_exit3_wall - 100.0 + 0.05, t_exit3_mono + 0.05, 0.43)),
+                          PlannerSetpointResult::kCached);
+
+                //    (c) Huge -3600.0 s backward step, 1 hour later: wall returns to exit3,
+                //        steady = exit3_mono + 3600 -> H = exit3 + 3.5 succeeds!
+                controller_->mpcTrajectoryBuffer().clear();
+                EXPECT_EQ(ingestPlannerSetpoint(
+                              *controller_,
+                              make_phys(t_exit3_wall + 3.5, t_exit3_wall,
+                                        t_exit3_mono + 3600.0, 0.44)),
+                          PlannerSetpointResult::kCached);
+                controller_->mpcTrajectoryBuffer().clear();
+            }
+
+            // 5. Receiver-only -4.0 s backward step during established Mission 2:
+            //    after exit4 and fresh stage (exit4 + 0.10 / mono + 0.10), receiver wall jumps
+            //    -4.0 s while sender continues on exit4 + 0.30 (and +3.5 s staged exit4 + 3.80).
+            if (state() == state_type::Hover) {
+                const double t_tmp_wall = now_ + 0.05;
+                const double t_tmp_mono = sensor_.current_monotonic_s + 0.05;
+                sync_phys(t_tmp_wall, t_tmp_mono);
+                ASSERT_TRUE(controller_->postCommand(FlightCommand::Track, t_tmp_wall));
+                at(t_tmp_wall);
+                ASSERT_EQ(state(), state_type::Custom1);
+            }
+            const double t_exit4_wall = now_ + 0.05;
+            const double t_exit4_mono = sensor_.current_monotonic_s + 0.05;
+            sync_phys(t_exit4_wall, t_exit4_mono);
+            ASSERT_TRUE(controller_->postCommand(FlightCommand::Hover, t_exit4_wall));
+            at(t_exit4_wall);
+            ASSERT_EQ(state(), state_type::Hover);
+
+            const double t_m2_wall = t_exit4_wall + 0.10;
+            const double t_m2_mono = t_exit4_mono + 0.10;
+            sync_phys(t_m2_wall, t_m2_mono);
+            ASSERT_TRUE(controller_->postCommand(FlightCommand::Track, t_m2_wall));
+            at(t_m2_wall);
+            ASSERT_EQ(state(), state_type::Custom1);
+            ASSERT_EQ(ingestPlannerSetpoint(
+                          *controller_, make_phys(t_m2_wall, t_m2_wall, t_m2_mono, 0.31)),
+                      PlannerSetpointResult::kCached);
+            sync_phys(t_m2_wall + 0.002, t_m2_mono + 0.002);
+            at(t_m2_wall + 0.002);
+            ASSERT_EQ(state(), state_type::Custom1);
+
+            // Receiver-only -4.0 s backward step at mono = exit4_mono + 0.30:
+            // sender header = exit4_wall + 0.30, receiver wall = exit4_wall + 0.30 - 4.0.
+            const double t_rx_step_header = t_exit4_wall + 0.30;
+            const double t_rx_step_wall = t_rx_step_header - 4.0;
+            const double t_rx_step_mono = t_exit4_mono + 0.30;
+            sync_phys(t_rx_step_wall, t_rx_step_mono);
+            ASSERT_EQ(ingestPlannerSetpoint(
+                          *controller_,
+                          make_phys(t_rx_step_header, t_rx_step_wall, t_rx_step_mono, 0.62)),
+                      PlannerSetpointResult::kCached);
+            sync_phys(t_rx_step_wall + 0.002, t_rx_step_mono + 0.002);
+            at(t_rx_step_wall + 0.002);
+            ASSERT_EQ(state(), state_type::Custom1);
+            const auto out_rx = publishedCommand(*controller_);
+            ASSERT_TRUE(backend == TrackingBackend::DFBC ? out_rx.attitude : out_rx.position);
+            if (backend == TrackingBackend::PVA_SMC || backend == TrackingBackend::PVA_PD ||
+                backend == TrackingBackend::PX4_LOCAL) {
+                EXPECT_DOUBLE_EQ(out_rx.position_cmd.vx, 0.62);
+            }
+            if (backend != TrackingBackend::DFBC) {
+                // Sender +3.5 s staged renewal across receiver-only -4.0 s step also survives!
+                EXPECT_EQ(ingestPlannerSetpoint(
+                              *controller_,
+                              make_phys(t_rx_step_header + 3.5, t_rx_step_wall + 0.01,
+                                        t_rx_step_mono + 0.01, 0.64)),
+                          PlannerSetpointResult::kCached);
+            }
+        }
+    }
 }
 
 }  // namespace

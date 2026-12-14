@@ -23,14 +23,25 @@ DroneController::DroneController(const SensorData& sensor_data) : sensor_data_(s
 
 DroneController::~DroneController() = default;
 
+bool DroneController::update(const Time& current_time) {
+    flight_effects_.clear();
+    current_time_exact_ = current_time;
+    current_time_ = current_time.toSec();
+    ControllerClock::set(current_time_);
+    return flight_->update();
+}
+
 bool DroneController::update(double current_time) {
     flight_effects_.clear();
     current_time_ = current_time;
-    ControllerClock::set(current_time);
+    current_time_exact_ =
+        (std::isfinite(current_time) && current_time >= 0.0) ? Time(current_time) : Time{};
+    ControllerClock::set(current_time_);
     return flight_->update();
 }
 
 std::optional<double> DroneController::nextWake() const { return flight_->nextWake(); }
+std::optional<uint64_t> DroneController::nextWakeNs() const { return flight_->nextWakeNs(); }
 
 bool DroneController::postCommand(FlightCommand command, double receipt_sec) {
     // State decisions have always used the turn clock; preserve command order.

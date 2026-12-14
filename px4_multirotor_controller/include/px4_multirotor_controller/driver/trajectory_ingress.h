@@ -101,9 +101,46 @@ inline PlannerSetpointResult ingestPlannerSetpoint(DroneController& controller,
             }
         }
     }
-    if (usesPairedPvaTracking(config.tracking_backend)) {
+    const bool uses_effective_time =
+        usesStageEffectiveTime(config.tracking_backend, config.px4_local_lift);
+    const auto& exit_fence = controller.custom1ExitFence();
+    if (exit_fence.active) {
+        if (ingress.steady_receipt_s && exit_fence.steady_time_s) {
+            // Check pre-exit receipt before steady-time projection; defer pre-exit stage
+            // check until after projection so receiver-only forward wall steps recover
+            // the admitted source steady epoch cleanly.
+            const bool pre_exit_receipt = uses_effective_time
+                                              ? (*ingress.steady_receipt_s < *exit_fence.steady_time_s)
+                                              : (*ingress.steady_receipt_s <= *exit_fence.steady_time_s);
+            if (pre_exit_receipt) {
+                return PlannerSetpointResult::kRejectedEffectiveTime;
+            }
+        } else {
+            const double dispatch = ingress.receipt_time.toSec() + ingress.delivery_delay_s;
+            const bool rewound = !ingress.steady_receipt_s && ingress.delivery_delay_s >= 0.0 &&
+                dispatch < exit_fence.domain_time.toSec() - config.planning_period &&
+                std::abs(trajectory.scheduled_lead_s) <= config.planning_period;
+            if (rewound) {
+                controller.clearCustom1ExitFence();
+            } else {
+                const bool pre_exit_receipt = uses_effective_time
+                                                  ? (ingress.receipt_time < exit_fence.domain_time)
+                                                  : (ingress.receipt_time <= exit_fence.domain_time);
+                const bool pre_exit_stage =
+                    uses_effective_time && ingress.header_stamp <= exit_fence.domain_time;
+                if (pre_exit_receipt || pre_exit_stage) {
+                    return PlannerSetpointResult::kRejectedEffectiveTime;
+                }
+            }
+        }
+    }
+    if (uses_effective_time) {
         auto& buffer = controller.mpcTrajectoryBuffer();
-        const auto& previous = buffer.hasPending() ? buffer.pending() : buffer.active();
+        // Promote any already-due pending segments before projecting or ordering
+        // the incoming stage so activation-time steady re-anchoring updates `previous` first.
+        promoteTrajectorySample(buffer, ingress.receipt_time, config.tracking_backend,
+                                config.px4_local_lift, ingress.steady_receipt_s);
+        const auto& previous = buffer.hasPending() ? buffer.latestPending() : buffer.active();
         if (trajectory.steady_stage_start_s && previous.is_valid && previous.steady_stage_start_s) {
             const double projected = *previous.steady_stage_start_s +
                 (static_cast<int64_t>(ingress.header_stamp.toNSec()) -
@@ -135,14 +172,47 @@ inline PlannerSetpointResult ingestPlannerSetpoint(DroneController& controller,
                 std::abs(trajectory.scheduled_lead_s) <= config.planning_period;
             if (!rewound) return PlannerSetpointResult::kRejectedEffectiveTime;
         }
+        if (exit_fence.active && ingress.steady_receipt_s && exit_fence.steady_time_s &&
+            trajectory.steady_stage_start_s) {
+            if (*trajectory.steady_stage_start_s <= *exit_fence.steady_time_s) {
+                return PlannerSetpointResult::kRejectedEffectiveTime;
+            }
+            if (!exit_fence.domain_time.isZero()) {
+                // If wall time stepped backward across Custom1 exit, delayed pre-exit
+                // packets can look like future staged setpoints on the stepped clock
+                // (e.g. a -4 s step maps exit-10 ms to +3.99 s inside the 5 s window).
+                // Reject ambiguous future stages whose header could belong to the old
+                // exit epoch while preserving ordinary 3.5 s prestaging (no backward
+                // step, or outside the pre-exit ambiguity window), receiver-only steps
+                // after a new epoch is active, and immediate present-time recovery.
+                const double old_epoch_offset_s =
+                    (static_cast<int64_t>(ingress.header_stamp.toNSec()) -
+                     static_cast<int64_t>(exit_fence.domain_time.toNSec())) * 1e-9;
+                const double steady_stage_offset_s =
+                    *trajectory.steady_stage_start_s - *exit_fence.steady_time_s;
+                const double epoch_step_since_exit_s =
+                    old_epoch_offset_s - steady_stage_offset_s;
+                const double planning_period_s =
+                    config.planning_period > 0.0 ? config.planning_period : 0.1;
+                const double present_lead_tol_s = planning_period_s * 1.25;
+                const double backward_step_tol_s = std::min(0.1, planning_period_s);
+                const double steady_since_exit_s =
+                    *ingress.steady_receipt_s - *exit_fence.steady_time_s;
+                if (epoch_step_since_exit_s < -backward_step_tol_s &&
+                    trajectory.scheduled_lead_s > present_lead_tol_s + 1e-6 &&
+                    steady_since_exit_s <= 2.0 * kMaxPlannerStagingLeadS &&
+                    old_epoch_offset_s >= -kMaxPlannerStagingLeadS &&
+                    old_epoch_offset_s <= kMaxPlannerStagingLeadS) {
+                    return PlannerSetpointResult::kRejectedEffectiveTime;
+                }
+            }
+        }
         if ((config.planning_period > 0.0 &&
              trajectory.scheduled_lead_s < -config.planning_period - 1e-9) ||
-            (trajectory.steady_stage_start_s && *trajectory.steady_stage_start_s <= 0.0))
+            (trajectory.steady_stage_start_s && *trajectory.steady_stage_start_s <= 0.0) ||
+            trajectory.scheduled_lead_s > kMaxPlannerStagingLeadS)
             return PlannerSetpointResult::kRejectedEffectiveTime;
     }
-    if (usesStageEffectiveTime(config.tracking_backend, config.px4_local_lift) &&
-        trajectory.scheduled_lead_s > kMaxPlannerStagingLeadS)
-        return PlannerSetpointResult::kRejectedEffectiveTime;
 
     // A delayed ROS owner must not grant a fresh lease to a reference that expired
     // in its callback queue. Scheduled stages keep their original effective time.
@@ -152,8 +222,10 @@ inline PlannerSetpointResult ingestPlannerSetpoint(DroneController& controller,
         ingress.delivery_delay_s - trajectory.scheduled_lead_s >
             config.planning_period * std::max(1.0, config.safety.paired_pva_reference_grace_periods))
         return PlannerSetpointResult::kRejectedEffectiveTime;
-    cacheTrajectorySample(controller.mpcTrajectoryBuffer(), trajectory, ingress.receipt_time,
-                          config, ingress.steady_receipt_s);
+    if (!cacheTrajectorySample(controller.mpcTrajectoryBuffer(), trajectory, ingress.receipt_time,
+                               config, ingress.steady_receipt_s)) {
+        return PlannerSetpointResult::kRejectedEffectiveTime;
+    }
     return PlannerSetpointResult::kCached;
 }
 
